@@ -3147,36 +3147,29 @@ impl Transport {
         state.local_client_interfaces.iter().any(|i| i.name == interface_name)
     }
 
+    /// A tunnel packet from the other end of a connection: its transport
+    /// identity's public key, the hash of the interface's name, a random hash,
+    /// and a signature. RNS 1.6 adds a map after it, with its version and the
+    /// costs it asks, and signs that too. Nothing here needs what it says.
     pub fn tunnel_synthesize_handler(data: &[u8], packet: &Packet) {
-        // Tunnel synthesize handler for tunnel synthesis control destination
-        // Validates tunnel establishment and calls handle_tunnel
-        
-        let expected_length = crate::identity::KEYSIZE / 8 
-            + crate::identity::HASHLENGTH / 8
-            + crate::reticulum::TRUNCATED_HASHLENGTH / 8
-            + crate::identity::SIGLENGTH / 8;
-        
-        if data.len() != expected_length {
-            log(&format!("Invalid tunnel synthesis packet size"), LOG_DEBUG, false, false);
+        const ID: usize = crate::identity::KEYSIZE / 8 + crate::identity::HASHLENGTH / 8;
+        const SIGNED: usize = ID + crate::reticulum::TRUNCATED_HASHLENGTH / 8;
+        const REQUIRED: usize = SIGNED + crate::identity::SIGLENGTH / 8;
+
+        let Some(receiving_interface) = &packet.receiving_interface else { return };
+        if data.len() < REQUIRED {
+            log("Invalid tunnel synthesis packet size", LOG_DEBUG, false, false);
             return;
         }
-
-        let public_key = &data[0..crate::identity::KEYSIZE / 8];
-        let interface_hash = &data[crate::identity::KEYSIZE / 8
-            ..crate::identity::KEYSIZE / 8 + crate::identity::HASHLENGTH / 8];
-        let tunnel_id_data = [public_key, interface_hash].concat();
-        let tunnel_id_hash = crate::identity::full_hash(&tunnel_id_data);
-        
-        // Extract random hash (we don't validate signature without load_public_key)
-        let _random_hash = &data[crate::identity::KEYSIZE / 8 + crate::identity::HASHLENGTH / 8
-            ..crate::identity::KEYSIZE / 8 + crate::identity::HASHLENGTH / 8 + crate::reticulum::TRUNCATED_HASHLENGTH / 8];
-        
-        // TODO: Validate signature when Identity::load_public_key is implemented
-        // For now, accept tunnel establishment without validation
-        
-        if let Some(receiving_interface) = &packet.receiving_interface {
-            Transport::handle_tunnel(tunnel_id_hash, receiving_interface.clone());
+        let (signed, rest) = data.split_at(SIGNED);
+        let (signature, details) = rest.split_at(REQUIRED - SIGNED);
+        let valid = Identity::from_public_key(&data[..crate::identity::KEYSIZE / 8])
+            .is_ok_and(|remote| remote.validate(signature, &[signed, details].concat()));
+        if !valid {
+            log(&format!("Invalid tunnel synthesis signature on {receiving_interface}"), LOG_DEBUG, false, false);
+            return;
         }
+        Transport::handle_tunnel(crate::identity::full_hash(&data[..ID]), receiving_interface.clone());
     }
 
     pub fn handle_tunnel(tunnel_id: Vec<u8>, interface: String) {
@@ -9450,6 +9443,58 @@ pub(crate) mod tests {
             state.interfaces.retain(|i| i.name != iface_name);
             state.tunnels.remove(&tunnel_id);
         }
+    }
+
+    /// RNS 1.6 puts a map with its version after the signature of a tunnel
+    /// packet. One that stock 1.6.2 made is taken, and so is one without the map,
+    /// as 1.5 makes it. Until 2026-12-16 only the second was, so a node here gave
+    /// no 1.6 device its routes back when it reconnected.
+    #[test]
+    fn a_tunnel_packet_is_taken_with_and_without_the_map_of_rns_1_6() {
+        const STOCK_1_6_2: &str =
+            "1086742722016793b211e22e32728ab484b2c774fd7f2bbddea179bad691af2dadc273c9cd375b9e591f9604ae03cbee\
+             9667eabb3f068b904b5734cc92c10d2c2734d4df1ce7edf45947c570967f0a0df52eb7ae0a25b02aca6f955e84b1b8f3\
+             8d4131fdb6a4ffc81d011484a7a546ae5fcb59b8807fd107462fc286a065881dfd10dc374d8f0751182c28ae3e486ff7\
+             1d306d8ad98ea9f7be7a0664567a5de9f46ee1a9856f87c8ba4df39999764e0885ccfda3524e53ccfca5312e362e3201\
+             c3ccfbcb4037800000000000ccfacb402f99999999999a";
+        let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = ReceiptStateRestore::new();
+        let _ifaces_restore = InterfacesRestore::new();
+        let name = "test-tunnel-forms";
+        let stub = InterfaceStub { name: name.to_string(), out: true, ..InterfaceStub::default() };
+        TRANSPORT.lock().unwrap().interfaces.push(stub);
+        let tunnel_after = |data: &[u8]| {
+            let mut packet = Packet::new(None, data.to_vec(), crate::packet::DATA, crate::packet::NONE, BROADCAST,
+                crate::packet::HEADER_1, None, None, false, crate::packet::FLAG_UNSET);
+            packet.receiving_interface = Some(name.to_string());
+            Transport::tunnel_synthesize_handler(data, &packet);
+            let mut state = TRANSPORT.lock().unwrap();
+            let interface = state.interfaces.iter_mut().find(|i| i.name == name).expect("the stub");
+            let tunnel = interface.tunnel_id.take();
+            if let Some(id) = &tunnel {
+                assert!(state.tunnels.remove(id).is_some());
+            }
+            tunnel
+        };
+
+        let stock = crate::network_stamps::tests::bytes(STOCK_1_6_2);
+        let id = crate::identity::full_hash(&stock[..96]);
+        assert_eq!(crate::hexrep(&id, false), "528da648235a8d812de0b4284576b8d4b9852666ac47734ea6b41449eddafb50");
+        assert_eq!(tunnel_after(&stock), Some(id));
+        for changed in [0, 100, 120, stock.len() - 1] {
+            let mut stock = stock.clone();
+            stock[changed] ^= 1;
+            assert_eq!(tunnel_after(&stock), None, "byte {changed} is signed");
+        }
+        assert_eq!(tunnel_after(&stock[..176]), None, "the map is signed");
+        assert_eq!(tunnel_after(&stock[..175]), None);
+
+        let identity = Identity::new(true);
+        let mut own = identity.get_public_key().unwrap();
+        own.extend_from_slice(&[7; 48]);
+        let id = crate::identity::full_hash(&own[..96]);
+        own.extend_from_slice(&identity.sign(&own));
+        assert_eq!(tunnel_after(&own), Some(id));
     }
 
     /// Regression: `handle_tunnel` called a second time must update the existing
