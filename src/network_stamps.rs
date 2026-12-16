@@ -42,9 +42,9 @@
 //! at the end of an announce's app data and 16 at the end of a path request. A
 //! link request does not grow: its X25519 public key is the stamp.
 //!
-//! Nothing is stamped until the host says so ([`set_stamping`]): the apps from
+//! Nothing is stamped until the host says so ([`set_stamping`]). The apps from
 //! before Android 0.2.0 and iOS 2.0 reject a stamped announce from their RFed
-//! node, so a node they use must not make one.
+//! node, so the old node, which they use, makes none.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};

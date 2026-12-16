@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use reticulum_rust::network_stamps::{set_stamping, Stamping};
 use reticulum_rust::reticulum::Reticulum;
 use reticulum_rust::version::VERSION;
 
@@ -77,6 +78,11 @@ fn main() {
         false,
         false,
     );
+
+    // What this node sends itself: its path requests, and the announces of its
+    // own addresses if its config has any. What it passes on goes as it came. A
+    // node can't stamp for the device that sent it.
+    set_stamping(Stamping::All);
 
     let init_result = std::panic::catch_unwind(|| {
         Reticulum::init(config_dir, Some(loglevel), None, None, false, None)
