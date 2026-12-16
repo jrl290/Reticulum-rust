@@ -236,6 +236,9 @@ pub struct Destination {
 	/// default. Used only by the Retichat iOS Notification Service Extension,
 	/// whose ratchets belong to the app. See `set_ratchets_frozen`.
 	pub ratchets_frozen: bool,
+	/// Whether its announces carry a network stamp, where this process makes
+	/// them (`crate::network_stamps`). On by default.
+	pub stamps_announces: bool,
 	/// The ratchet state every clone of this destination shares (Python has
 	/// one live Destination object; Rust clones it into the router, into
 	/// Transport's registered copy and into the copies Transport announces
@@ -288,6 +291,7 @@ impl Clone for Destination {
 			ratchets_path: self.ratchets_path.clone(),
 			ratchets_mirror_path: self.ratchets_mirror_path.clone(),
 			ratchets_frozen: self.ratchets_frozen,
+			stamps_announces: self.stamps_announces,
 			ratchet_shared: Arc::clone(&self.ratchet_shared),
 			ratchet_generation: self.ratchet_generation,
 			enforce_ratchets: self.enforce_ratchets,
@@ -341,6 +345,7 @@ impl Default for Destination {
 			ratchets_path: None,
 			ratchets_mirror_path: None,
 			ratchets_frozen: false,
+			stamps_announces: true,
 			ratchet_shared: Arc::new(Mutex::new(SharedRatchetState::default())),
 			ratchet_generation: 0,
 			enforce_ratchets: false,
@@ -541,6 +546,7 @@ impl Destination {
 			ratchets_path: None,
 			ratchets_mirror_path: None,
 			ratchets_frozen: false,
+			stamps_announces: true,
 			ratchet_shared: Arc::new(Mutex::new(SharedRatchetState::default())),
 			ratchet_generation: 0,
 			enforce_ratchets: false,
@@ -639,6 +645,7 @@ impl Destination {
 			ratchets_path: None,
 			ratchets_mirror_path: None,
 			ratchets_frozen: false,
+			stamps_announces: true,
 			ratchet_shared: Arc::new(Mutex::new(SharedRatchetState::default())),
 			ratchet_generation: 0,
 			enforce_ratchets: false,
@@ -874,8 +881,10 @@ impl Destination {
 		let public_key = identity.get_public_key()?;
 		
 		// The network stamp goes after the app data, inside what is signed
-		if let Some(extension) = crate::network_stamps::announce_extension(&self.hash, &public_key, &self.name_hash) {
-			announce_app_data.extend_from_slice(&extension);
+		if self.stamps_announces {
+			if let Some(extension) = crate::network_stamps::announce_extension(&self.hash, &public_key, &self.name_hash) {
+				announce_app_data.extend_from_slice(&extension);
+			}
 		}
 		
 		// Generate random hash: 5 random bytes + 5 bytes timestamp
@@ -1543,6 +1552,9 @@ mod tests {
 		crate::network_stamps::tests::keep_stamp(&destination.hash, [0x55; 14]);
 		let expected = [&b"name"[..], &[0xC1, 0x00], &[0x55; 14], &[0x00, 0x00]].concat();
 		assert_eq!(app_data_after_signature(&mut destination), expected);
+
+		destination.stamps_announces = false;
+		assert_eq!(app_data_after_signature(&mut destination), b"name");
 	}
 
 	/// A1: RNS/Destination.py:415 `receive()` never handles REQUEST — a DATA

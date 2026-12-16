@@ -246,6 +246,20 @@ impl Announces {
             }
         }
     }
+
+    /// The address to make a stamp for now, what it is made over and what it
+    /// is to be worth.
+    fn first_wanted(&self) -> Option<(Vec<u8>, Vec<u8>, u16)> {
+        self.wanted.front().map(|w| (w.destination_hash.clone(), w.material.clone(), w.value))
+    }
+
+    /// Takes the first address off the list and gives the next. Both under one
+    /// lock: an address wanted between the two would find the list empty and
+    /// start a second thread.
+    fn next_wanted(&mut self) -> Option<(Vec<u8>, Vec<u8>, u16)> {
+        self.wanted.pop_front();
+        self.first_wanted()
+    }
 }
 
 /// The 18 bytes that end the app data of an address's announce, inside what
@@ -297,9 +311,8 @@ pub fn after_announce_stamp(
 }
 
 fn make_wanted_stamps() {
-    loop {
-        let next = ANNOUNCES.lock().unwrap().wanted.front().map(|w| (w.destination_hash.clone(), w.material.clone(), w.value));
-        let Some((destination_hash, material, value)) = next else { return };
+    let mut next = ANNOUNCES.lock().unwrap().first_wanted();
+    while let Some((destination_hash, material, value)) = next {
         let started = Instant::now();
         // Half the cores: an app's screen needs the others.
         let stamp = find_stamp(&material, value, (cores() / 2).max(1));
@@ -325,12 +338,14 @@ fn make_wanted_stamps() {
         for then in then {
             then();
         }
-        // Announces built before now went out without the stamp. Reticulum
-        // takes an announce in only when its time, in whole seconds, is later
-        // than the last one's, so the next one waits for that.
-        thread::sleep(Duration::from_secs(2));
-        Transport::announce_stamp_made(&destination_hash);
-        ANNOUNCES.lock().unwrap().wanted.pop_front();
+        if Transport::is_published(&destination_hash) {
+            // It was announced without the stamp already. Reticulum takes an
+            // announce in only when its time, in whole seconds, is later than
+            // the last one's, so the next one waits for that.
+            thread::sleep(Duration::from_secs(2));
+            Transport::announce_stamp_made(&destination_hash);
+        }
+        next = ANNOUNCES.lock().unwrap().next_wanted();
     }
 }
 
@@ -715,6 +730,18 @@ pub(crate) mod tests {
 
         assert_eq!(announce_extension(&[5; 16], &key, &name_hash), None);
         assert!(!ANNOUNCES.lock().unwrap().wanted.iter().any(|w| w.destination_hash == [5; 16]));
+    }
+
+    #[test]
+    fn taking_an_address_off_the_list_gives_the_next() {
+        let mut announces = Announces::default();
+        for address in [1u8, 2] {
+            let wanted = Wanted { destination_hash: vec![address], material: Vec::new(), value: 0, then: Vec::new() };
+            announces.wanted.push_back(wanted);
+        }
+        assert_eq!(announces.first_wanted().map(|w| w.0), Some(vec![1]));
+        assert_eq!(announces.next_wanted().map(|w| w.0), Some(vec![2]));
+        assert_eq!(announces.next_wanted(), None);
     }
 
     #[test]
