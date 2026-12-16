@@ -41,7 +41,9 @@
 //! up to five minutes after that hour, and takes six again. This is a port of
 //! AnnounceRateTable in Mark Qvist's RNS 1.6.2 (Storage.py), with the defaults
 //! of Interface.py. One without a network stamp counts for nothing: an RNS 1.6
-//! node drops it, and an older one has no limit unless it is given one.
+//! node drops it. RNS 1.5.2 has the same limit for every announce and never drops
+//! its count: an announce that comes an hour or more after the last takes one off.
+//! Its nodes keep a path for a week, so the count kept here is that of RNS 1.6.
 //!
 //! RNS sends one announce on all of its interfaces. Nodes pass it on to each
 //! other and know it when they hear it again, so it counts once. Separate
