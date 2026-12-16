@@ -797,8 +797,8 @@ type RequestExtension = [u8; crate::network_stamps::REQUEST_EXTENSION_LEN];
 enum RequestStamp {
     /// This process asks: one is made, if it stamps its requests.
     Make,
-    /// Someone else asks, and this is what came with the request. A stamp is
-    /// never made for another.
+    /// This is what goes with it: what came with someone else's request, as a
+    /// stamp is never made for another, or one made for several interfaces.
     Received(Option<RequestExtension>),
 }
 
@@ -4420,12 +4420,8 @@ impl Transport {
             let _ = Transport::outbound(&mut packet);
         }
 
-        for (destination_hash, blocked_if) in path_requests {
-            if blocked_if.is_none() {
-                Transport::request_path(&destination_hash, None, None, None, None);
-            } else {
-                Transport::request_path(&destination_hash, None, blocked_if, None, None);
-            }
+        for (destination_hash, asked_from) in path_requests {
+            Transport::rediscover_path(&destination_hash, asked_from);
         }
 
         let held_ms = jobs_lock_started.elapsed().as_millis();
@@ -7579,6 +7575,28 @@ impl Transport {
     ) {
         let _ = requestor_transport_id;
         Transport::send_path_request(destination_hash, request_tag.or(tag), attached_interface, RequestStamp::Make);
+    }
+
+    /// Looks for another way to `destination_hash` after a link to it through
+    /// this node went unanswered: asks on every interface but the one the link
+    /// request came from (`asked_from`), with one tag, so that a node that
+    /// hears it on two of them takes it for one question.
+    fn rediscover_path(destination_hash: &[u8], asked_from: Option<String>) {
+        let Some(asked_from) = asked_from else {
+            return Transport::request_path(destination_hash, None, None, None, None);
+        };
+        let others: Vec<String> = TRANSPORT.lock().unwrap().interfaces.iter()
+            .filter(|i| i.online && i.out && i.name != asked_from)
+            .map(|i| i.name.clone())
+            .collect();
+        let destination_hash = destination_hash.to_vec();
+        spawn_transport_task(move || {
+            let tag = Identity::get_random_hash();
+            let stamp = crate::network_stamps::path_request_extension(&destination_hash, &tag);
+            for interface in others {
+                Transport::send_path_request(&destination_hash, Some(tag.clone()), Some(interface), RequestStamp::Received(stamp));
+            }
+        });
     }
 
     fn send_path_request(
@@ -14153,6 +14171,30 @@ pub(crate) mod tests {
             assert_eq!(stamped[48..50], [0xC1, 0]);
             let material = [&wanted[..], &stamped[32..48]].concat();
             assert!(crate::network_stamps::is_worth(&material, &stamped[50..], crate::network_stamps::PATH_REQUEST_VALUE));
+        }
+
+        /// A link through this node to a destination that has moved goes
+        /// unanswered, and the node asks for another way where the link request
+        /// did not come from. Until 2026-12-16 it asked only there, so a device
+        /// that moved stayed lost until it announced again.
+        #[test]
+        fn another_way_is_asked_for_where_the_link_did_not_come_from() {
+            let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let fixture = Fixture::new(InterfaceStub::MODE_FULL);
+            let back = Arc::new(Mutex::new(Vec::new()));
+            install_sync_outbound_handler(REQ_IFACE, back.clone());
+            let moved = Identity::get_random_hash();
+
+            Transport::rediscover_path(&moved, Some(REQ_IFACE.to_string()));
+            // The question waits on the worker in two steps.
+            fixture.drain();
+            let asked = fixture.drain().iter().filter(|raw| contains(raw, &moved)).count();
+            assert_eq!((asked, back.lock().unwrap().len()), (1, 0));
+
+            Transport::rediscover_path(&moved, None);
+            let asked = fixture.drain().iter().filter(|raw| contains(raw, &moved)).count();
+            uninstall_sync_outbound_handler(REQ_IFACE);
+            assert_eq!((asked, back.lock().unwrap().len()), (2, 1), "a program of this computer asked: everywhere");
         }
 
         /// RNS 1.5.2 path_request asks only online interfaces
