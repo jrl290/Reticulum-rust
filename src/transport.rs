@@ -109,6 +109,10 @@ pub const AUTO_ANNOUNCE_HOLDOFF_SECS: f64 = 6.0 * 60.0 * 60.0;
 /// twenty destinations are out in under four minutes, in the order they
 /// were asked, and nothing is ever dropped.
 pub const OWN_ANNOUNCE_SPACING_SECS: f64 = 10.0;
+/// How long a node remembers the addresses behind a TCP connection that is
+/// gone, and gives them back when it returns: ten minutes in RNS 1.6
+/// (RNS/Transport.py TUNNEL_RECONNECT_WINDOW), eight hours in 1.5.
+pub const LOST_CONNECTION_MEMORY_SECS: f64 = 10.0 * 60.0;
 pub const DESTINATION_TIMEOUT: f64 = 60.0 * 60.0 * 24.0 * 7.0;
 pub const MAX_RECEIPTS: usize = 1024;
 pub const MAX_RATE_TIMESTAMPS: usize = 16;
@@ -1598,9 +1602,11 @@ impl Transport {
     /// whoever sent it: `refresh_interval`, or `AUTO_ANNOUNCE_HOLDOFF_SECS`
     /// without one. A flapping interface therefore costs no more than the
     /// refresh does, while an interface seen for the first time (roaming)
-    /// is announced on at once. Announces the application sends itself are
-    /// never held; they start the period. (The reference has no automatic
-    /// announces at all; PARITY-AUDIT-1.5.2.md B22.)
+    /// is announced on at once, and so is a TCP connection that was gone for
+    /// longer than its node remembers (LOST_CONNECTION_MEMORY_SECS). Announces
+    /// the application sends itself are never held; they start the period.
+    /// (The reference has no automatic announces at all;
+    /// PARITY-AUDIT-1.5.2.md B22.)
     ///
     /// Calling `publish_destination` with the same hash a second time
     /// updates the existing entry (e.g. to change the refresh interval
@@ -2163,11 +2169,13 @@ impl Transport {
         // via all other interfaces: 138 announces from the fcm bridge in a
         // 35 min reconnect loop, 24 from the Android app in 40 min, both
         // blocked by the public node's per-destination limiter, so their
-        // direct paths vanished. PARITY-AUDIT-1.5.2.md B22.
+        // direct paths vanished. PARITY-AUDIT-1.5.2.md B22. A TCP connection
+        // that was gone for longer than its node remembers is the exception.
         if transitioned_up {
             log(&format!("Interface {} transitioned online", name), LOG_NOTICE, false, false);
             {
                 let mut state = TRANSPORT.lock().unwrap();
+                Self::announce_again_where_forgotten_locked(&mut state, name, now());
                 state.up_edge_pending_interfaces.insert(name.to_string());
                 state.published_last_checked = 0.0;
             }
@@ -2176,6 +2184,28 @@ impl Transport {
         if transitioned_down {
             log(&format!("Interface {} transitioned offline", name), LOG_NOTICE, false, false);
             Self::notify_interface_down(name);
+        }
+    }
+
+    /// The TCP connection `name` is back. Where it was gone for longer than the
+    /// node at its other end remembers (LOST_CONNECTION_MEMORY_SECS), the
+    /// published destinations are due on it again, inside their period too.
+    ///
+    /// The time is counted from the last packet received on it, since an app
+    /// that was suspended learns of the loss only when it runs again. It is
+    /// counted from a later announce too, so a connection that keeps dropping
+    /// carries each destination once in ten minutes at most.
+    fn announce_again_where_forgotten_locked(state: &mut TransportState, name: &str, now_ts: f64) {
+        let Some(heard_at) = state.interfaces.iter()
+            .find(|i| i.name == name && !i.repr.is_empty())
+            .map(|i| i.last_inbound_at)
+        else {
+            return;
+        };
+        for ((_, iface), sent_at) in state.announce_sent_at.iter_mut() {
+            if iface == name && now_ts - sent_at.max(heard_at) >= LOST_CONNECTION_MEMORY_SECS {
+                *sent_at = 0.0;
+            }
         }
     }
 
@@ -10473,6 +10503,83 @@ pub(crate) mod tests {
         Transport::reset_announce_history();
         uninstall_sync_outbound_handler(iface_a);
         uninstall_sync_outbound_handler(iface_b);
+    }
+
+    /// A node forgets the addresses behind a lost TCP connection after ten
+    /// minutes (RNS 1.6), so one that returns later carries the published
+    /// destinations' announces again, inside their period too. A radio's
+    /// return (an interface without a tunnel) changes nothing for the nodes
+    /// that hear it.
+    #[test]
+    fn a_tcp_connection_back_after_ten_minutes_is_announced_on_again() {
+        let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = ReceiptStateRestore::new();
+        let _ifaces_restore = InterfacesRestore::new();
+        {
+            let mut state = TRANSPORT.lock().unwrap();
+            state.identity = Some(Identity::new(true));
+            state.published_destinations.clear();
+            state.announce_sent_at.clear();
+            state.up_edge_pending_interfaces.clear();
+            state.last_mgmt_announce = now() + 60.0; // suppress mgmt sweep
+        }
+        let destination = Destination::new_inbound(
+            Some(Identity::new(true)),
+            DestinationType::Single,
+            "return_test".to_string(),
+            vec!["parity".to_string()],
+        )
+        .expect("inbound destination");
+        let dest_hash = destination.hash.clone();
+        Transport::register_destination(destination);
+        Transport::publish_destination(dest_hash.clone(), Some(Duration::from_secs(3900)), None);
+
+        let names = ["test-return-tcp", "test-return-radio"];
+        let captured = names.map(|name| {
+            let captured: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+            install_sync_outbound_handler(name, captured.clone());
+            let mut stub_config = InterfaceStubConfig::default();
+            stub_config.name = name.to_string();
+            stub_config.repr = name.ends_with("tcp").then(|| "TCPInterface[test/192.0.2.1:4242]".to_string());
+            stub_config.online = Some(false);
+            stub_config.out = true;
+            stub_config.mode = InterfaceStub::MODE_FULL;
+            Transport::register_interface_stub_config(stub_config);
+            captured
+        });
+        // Both drop and return: last heard from `heard` seconds ago, last
+        // announced on `announced` seconds ago. The announces each carries then.
+        let back_after = |heard: f64, announced: f64| {
+            {
+                let mut state = TRANSPORT.lock().unwrap();
+                state.interfaces.iter_mut().for_each(|i| i.last_inbound_at = now() - heard);
+                state.announce_sent_at.values_mut().for_each(|at| *at = now() - announced);
+            }
+            for name in names {
+                Transport::set_interface_online(name, false);
+                Transport::set_interface_online(name, true);
+            }
+            for _ in 0..3 {
+                {
+                    let mut state = TRANSPORT.lock().unwrap();
+                    state.published_last_announced_at = 0.0; // pacing is not under test
+                    state.interfaces.iter_mut().for_each(|i| i.own_announce_allowed_at = 0.0);
+                }
+                Transport::jobs();
+            }
+            captured.each_ref().map(|c| std::mem::take(&mut *c.lock().unwrap()).len())
+        };
+        assert_eq!(back_after(0.0, 0.0), [1, 1], "the first time up");
+        assert_eq!(back_after(660.0, 1200.0), [1, 0], "gone for eleven minutes");
+        assert_eq!(back_after(540.0, 1200.0), [0, 0], "gone for nine: the node gives the path back");
+        assert_eq!(back_after(1200.0, 540.0), [0, 0], "announced nine minutes ago, on a connection that keeps dropping");
+        assert_eq!(back_after(0.0, 3960.0), [1, 1], "the period is over");
+
+        for name in names {
+            uninstall_sync_outbound_handler(name);
+            Transport::deregister_interface_stub(name);
+        }
+        Transport::unpublish_destination(&dest_hash);
     }
 
     /// A spawned TCP/Backbone client, and a client whose initial connect

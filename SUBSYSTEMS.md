@@ -137,15 +137,23 @@ the refresh sweep inside `Transport::jobs()`)
   period (see hold-off below). This covers: TCP reconnect, Wi-Fi join,
   cellular handover, app foreground. A cold start is not an up-edge for
   an interface registered already online.
+- **Announce after a longer absence.** A node gives a returning TCP
+  connection its addresses back for ten minutes (RNS 1.6; eight hours in
+  1.5). One that was gone for longer (`LOST_CONNECTION_MEMORY_SECS`,
+  counted from the last packet received on it) is announced on when it
+  returns, inside the period too.
 - **Periodic refresh.** Every `refresh_interval` (per published dest)
   the destination is re-announced on every online non-access-point
   interface, targeted per interface, with the `app_data` given to
   `publish_destination` (or the destination's default app_data).
-  Default guidance: 30 minutes for IN/SINGLE peer destinations.
+  Default guidance: 65 minutes for IN/SINGLE peer destinations. RNS counts
+  an announce within an hour of the last one against the address. After
+  five of those it passes on one an hour at most, and 1.6 makes no path
+  from the others. 1.6 also drops a path nobody used after 105 minutes.
 - **Hold-off.** Both automatic announces are held per destination AND
   per interface to one per period, counted from the last announce of
   that destination there, whoever sent it: `refresh_interval`, or
-  `AUTO_ANNOUNCE_HOLDOFF_SECS` (30 min) when published without one (in
+  `AUTO_ANNOUNCE_HOLDOFF_SECS` (6 h) when published without one (in
   which case only up-edges announce it). The application's own
   announces always go out and start a period. Nothing announces on
   down-edges, link close or decrypt failure.
@@ -230,7 +238,7 @@ A typical Retichat-style app boot:
 ```
 1. StackRuntime brings up Reticulum and registers interfaces.
 2. App generates / loads identity and registers selfDest.
-3. App calls Transport::publish_destination(selfDest, 30 min).
+3. App calls Transport::publish_destination(selfDest, 65 min).
 4. App calls AppLinks::open(peerDest) for every durable peer.
 5. App calls AppLinks::set_inbound_callback(peerDest, handler).
 6. UI binds to AppLinks state stream (yellow/green/red per peer).
