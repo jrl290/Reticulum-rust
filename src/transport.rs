@@ -141,6 +141,15 @@ pub const MAX_RANDOM_BLOBS: usize = 64;
 /// again. This node keeps the path for a week: it would take every repeat for
 /// a copy, and the nodes behind it would never hear one.
 pub const REPEAT_REBROADCAST_SECS: f64 = 105.0 * 60.0;
+/// How long a transport node keeps a path that it has never sent anything
+/// along: RNS 1.6.2's UNUSED_PATH_LINGER. The next node of the path, if it
+/// runs RNS 1.6, has forgotten it by then, so a path request answered with it
+/// would send the asker into a dead end.
+pub const UNUSED_PATH_LINGER: f64 = 105.0 * 60.0;
+/// RNS 1.6.2 keeps them this many times as long on an interface slower than
+/// PATH_SLOW_BITRATE, in bits per second.
+pub const PATH_SLOW_LINGER_FACTOR: f64 = 10.0;
+pub const PATH_SLOW_BITRATE: f64 = 25_000.0;
 /// An announce's random blob: 5 random bytes, then its emission time as a
 /// 5-byte big-endian count of seconds.
 pub const RANDOM_BLOB_LEN: usize = 10;
@@ -715,7 +724,7 @@ pub enum AnnounceEntryValue {
 /// A single learned path to a destination. Replaces the old sparse-vector
 /// `Vec<PathEntryValue>` encoding. Each destination now stores a bounded
 /// `VecDeque<PathEntry>` (max N=3), ordered newest-first.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PathEntry {
     /// Wall-clock timestamp when this path was learned (Unix seconds).
     pub timestamp: f64,
@@ -729,12 +738,27 @@ pub struct PathEntry {
     pub receiving_interface: Option<String>,
     /// Packet hash of the announce that established this path.
     pub packet_hash: Vec<u8>,
+    /// Whether this node has sent anything along it, or along the same route
+    /// as an earlier announce gave it.
+    #[serde(default)]
+    pub used: bool,
+    /// The last announce with a network stamp that came over this route: the
+    /// one that established it, or the one just before. An address that must
+    /// reach RNS 1.5 and RNS 1.6 nodes sends a stamped announce and then one
+    /// without, and a 1.6 node that asks for the path reads only the first.
+    #[serde(default)]
+    pub stamped: Option<Vec<u8>>,
 }
 
 impl PathEntry {
     /// True when this entry's expiry has elapsed.
     pub fn is_expired(&self, now: f64) -> bool {
         now >= self.expires
+    }
+
+    /// Whether both lead over the same interface to the same next node.
+    fn is_same_route(&self, other: &PathEntry) -> bool {
+        self.receiving_interface == other.receiving_interface && self.next_hop == other.next_hop
     }
 }
 
@@ -1571,6 +1595,7 @@ impl Transport {
                                         expires: entry.expires,
                                         receiving_interface: interface_name,
                                         packet_hash: entry.packet_hash,
+                                        ..Default::default()
                                     };
                                     if loaded_dests.len() < 32 {
                                         loaded_dests.push(crate::hexrep(
@@ -2843,7 +2868,10 @@ impl Transport {
         };
         if let Some((_, best)) = selected {
             {
-            let packet_hash = best.packet_hash.clone();
+            // A request with a stamp comes from a node that may take stamped
+            // announces only.
+            let asked_with_stamp = extension.is_some_and(|e| crate::network_stamps::is_request_stamp(&e));
+            let packet_hash = best.stamped.filter(|_| asked_with_stamp).unwrap_or(best.packet_hash);
             let next_hop = best.next_hop.clone();
             let announce_hops = best.hops;
             let received_from_intf = best.receiving_interface.clone();
@@ -2910,6 +2938,10 @@ impl Transport {
             );
 
             packet.hops = announce_hops;
+            // The cache names the interface of the copy that came last. That
+            // can be one the asker itself sent back, and outbound() sends no
+            // announce to where it came from.
+            packet.receiving_interface = received_from_intf;
 
             let now_ts = now();
             let retries = PATHFINDER_R;
@@ -3366,6 +3398,7 @@ impl Transport {
                 expires: path_expires,
                 receiving_interface: Some(interface.to_string()),
                 packet_hash,
+                ..Default::default()
             });
             state.path_table_dirty = true;
             restored += 1;
@@ -4220,54 +4253,9 @@ impl Transport {
                 }
             }
 
-            let mut stale_paths = Vec::new();
-            // Multi-entry culling: iterate each dest's deque, evict expired
-            // entries, remove the dest entirely when its deque is empty.
-            let now_ts = now();
-            let mut cull_dirty = false;
-            for (destination_hash, entries) in state.path_table.iter_mut() {
-                // Evict individual expired entries
-                let before = entries.len();
-                entries.retain(|e| !e.is_expired(now_ts));
-                if entries.is_empty() {
-                    stale_paths.push(destination_hash.clone());
-                } else if entries.len() != before {
-                    cull_dirty = true;
-                }
-            }
-            // Apply mode-adjusted expiry for access-point / roaming
-            // interfaces: re-check each remaining entry's attached interface
-            // and remove those that have outlived their mode-specific expiry.
-            let mut ap_roam_stale: Vec<Vec<u8>> = Vec::new();
-            for (destination_hash, entries) in state.path_table.iter_mut() {
-                let before = entries.len();
-                entries.retain(|e| {
-                    let mut expiry = e.expires;
-                    if let Some(ref name) = e.receiving_interface {
-                        if let Some(mode) = interface_modes.get(name) {
-                            if *mode == InterfaceStub::MODE_ACCESS_POINT {
-                                expiry = e.timestamp + AP_PATH_TIME;
-                            } else if *mode == InterfaceStub::MODE_ROAMING {
-                                expiry = e.timestamp + ROAMING_PATH_TIME;
-                            }
-                        }
-                    }
-                    now_ts < expiry
-                });
-                if entries.is_empty() && before > 0 {
-                    ap_roam_stale.push(destination_hash.clone());
-                } else if entries.len() != before {
-                    cull_dirty = true;
-                }
-            }
-            if cull_dirty {
-                state.path_table_dirty = true;
-            }
-            for hash in ap_roam_stale {
-                if !stale_paths.contains(&hash) {
-                    stale_paths.push(hash);
-                }
-            }
+            // Evict the routes that have ended, and a destination with its
+            // last one.
+            let stale_paths = cull_routes(&mut state, now());
 
             let mut stale_discovery = Vec::new();
             for (destination_hash, entry) in state.discovery_path_requests.iter() {
@@ -4653,6 +4641,10 @@ impl Transport {
                         }
                         sent = true;
                     }
+                }
+
+                if sent {
+                    use_route(&mut state, dest_hash, &entry.receiving_interface, &entry.next_hop);
                 }
 
                 // ── Staleness check: multi-hop transport paths only (hops ≥ 2) ──
@@ -5173,6 +5165,7 @@ impl Transport {
         for deque in state.path_table.values() {
             for entry in deque {
                 active_paths.insert(entry.packet_hash.clone());
+                active_paths.extend(entry.stamped.clone());
             }
         }
         // Announces recorded in a tunnel are kept as well, as the reference
@@ -6559,6 +6552,8 @@ impl Transport {
                             expires,
                             receiving_interface: packet.receiving_interface.clone(),
                             packet_hash: packet_hash.clone(),
+                            used: false,
+                            stamped: Self::extract_announce_app_data(&packet).1.map(|_| packet_hash.clone()),
                         };
 
                         // Insert: get or create deque, dedup by ROUTE, push_front,
@@ -6604,14 +6599,17 @@ impl Transport {
                             .map_or(false, |routes| !routes.is_empty());
                         let is_new_emission = match new_emission_blob {
                             Some(ref blob) => {
-                                let interfaces = &state.interfaces;
+                                let (interfaces, forwards) = (&state.interfaces, state.transport_enabled);
                                 let now_ts = now();
                                 announce_is_new_emission(
                                     state.path_table.get(destination_hash.as_slice()),
                                     state.path_random_blobs.get(destination_hash.as_slice()).map(|seen| &seen.blobs),
                                     blob,
                                     packet.hops,
-                                    |route| route_is_live(route, interfaces, now_ts),
+                                    |route| {
+                                        let interface = interfaces.iter().find(|i| Some(&i.name) == route.receiving_interface.as_ref());
+                                        route_is_live(route, interface, forwards, now_ts)
+                                    },
                                 )
                             }
                             // Unreachable for an announce that passed signature
@@ -7037,11 +7035,8 @@ impl Transport {
                                 );
                             }
 
-                            // Refresh timestamp on the best path entry
-                            if let Some(deque) = state.path_table.get_mut(destination_hash) {
-                                if let Some(front) = deque.front_mut() {
-                                    front.timestamp = now();
-                                }
+                            if let Some(route) = use_route(&mut state, destination_hash, &outbound_interface_name, &next_hop) {
+                                route.timestamp = now();
                             }
                         }
                     }
@@ -7177,7 +7172,7 @@ impl Transport {
                         // non-local DATA packets.
 
                         // Extract best path info before any mutable borrow
-                        let forward: Option<(String, Vec<u8>)> = {
+                        let forward: Option<(String, Vec<u8>, Vec<u8>)> = {
                             if let Some(entries) = state.path_table.get(destination_hash) {
                                 let now_ts = crate::transport::now();
                                 entries.iter()
@@ -7198,7 +7193,7 @@ impl Transport {
                                             if new_raw.len() > 1 {
                                                 new_raw[1] = packet.hops;
                                             }
-                                            (out_iface.clone(), new_raw)
+                                            (out_iface.clone(), path.next_hop.clone(), new_raw)
                                         })
                                     })
                             } else {
@@ -7206,7 +7201,7 @@ impl Transport {
                             }
                         };
 
-                        if let Some((out_iface, new_raw)) = forward {
+                        if let Some((out_iface, next_hop, new_raw)) = forward {
                             crate::log(
                                 &format!("[FWD-DATA] dispatching dest={} to iface={} raw_len={}",
                                     crate::hexrep(destination_hash, false),
@@ -7215,12 +7210,8 @@ impl Transport {
                                 crate::LOG_NOTICE, false, false,
                             );
                             deferred_outbound.push((out_iface.clone(), new_raw));
-                            // Refresh path timestamp
-                            if let Some(entries) = state.path_table.get_mut(destination_hash) {
-                                let now_ts = crate::transport::now();
-                                for e in entries.iter_mut() {
-                                    e.timestamp = now_ts;
-                                }
+                            if let Some(route) = use_route(&mut state, destination_hash, &Some(out_iface), &next_hop) {
+                                route.timestamp = crate::transport::now();
                             }
                         } else {
                             crate::log(
@@ -7924,25 +7915,69 @@ fn random_blob_emitted(blob: &[u8; RANDOM_BLOB_LEN]) -> u64 {
     blob[5..10].iter().fold(0u64, |acc, b| (acc << 8) | *b as u64)
 }
 
-/// Whether a route can still carry traffic at `now`: not past its expiry,
-/// nor past the shorter life of a route learned over an access-point or
-/// roaming interface — the same test the path-table cull in `jobs()`
-/// applies, so a route counts as expired here exactly when the next cull
-/// would remove it.
-fn route_is_live(route: &PathEntry, interfaces: &[InterfaceStub], now: f64) -> bool {
+/// Whether a route can still carry traffic at `now`: not past its expiry, nor
+/// past the shorter life of a route learned over an access-point or roaming
+/// interface, nor, on a transport node, unused for so long that the node
+/// behind it has forgotten it (UNUSED_PATH_LINGER). A route to a neighbour,
+/// one hop away, has no node behind it. `cull_routes` removes exactly the
+/// routes that this calls dead. `interface` is the one the route leads over,
+/// None while that is not registered.
+fn route_is_live(route: &PathEntry, interface: Option<&InterfaceStub>, transport_enabled: bool, now: f64) -> bool {
     if route.is_expired(now) {
         return false;
     }
-    let mode = route
-        .receiving_interface
-        .as_deref()
-        .and_then(|name| interfaces.iter().find(|i| i.name == name))
-        .map(|i| i.mode);
-    match mode {
-        Some(m) if m == InterfaceStub::MODE_ACCESS_POINT => now < route.timestamp + AP_PATH_TIME,
-        Some(m) if m == InterfaceStub::MODE_ROAMING => now < route.timestamp + ROAMING_PATH_TIME,
-        _ => true,
+    let age = now - route.timestamp;
+    match interface.map(|i| i.mode) {
+        Some(InterfaceStub::MODE_ACCESS_POINT) if age >= AP_PATH_TIME => return false,
+        Some(InterfaceStub::MODE_ROAMING) if age >= ROAMING_PATH_TIME => return false,
+        _ => {}
     }
+    if route.used || route.hops <= 1 || !transport_enabled {
+        return true;
+    }
+    let slow = interface.and_then(|i| i.bitrate).is_some_and(|bitrate| bitrate > 0.0 && bitrate < PATH_SLOW_BITRATE);
+    age < UNUSED_PATH_LINGER * if slow { PATH_SLOW_LINGER_FACTOR } else { 1.0 }
+}
+
+/// Notes that something was sent along the route over `interface` to
+/// `next_hop`, and returns it.
+fn use_route<'a>(
+    state: &'a mut TransportState,
+    destination_hash: &[u8],
+    interface: &Option<String>,
+    next_hop: &[u8],
+) -> Option<&'a mut PathEntry> {
+    let TransportState { path_table, path_table_dirty, .. } = state;
+    let route = path_table
+        .get_mut(destination_hash)?
+        .iter_mut()
+        .find(|route| &route.receiving_interface == interface && route.next_hop == next_hop)?;
+    if !route.used {
+        route.used = true;
+        *path_table_dirty = true;
+    }
+    Some(route)
+}
+
+/// Removes the routes that are not live at `now` from the path table, and
+/// returns the destinations left without any.
+fn cull_routes(state: &mut TransportState, now: f64) -> Vec<Vec<u8>> {
+    let TransportState { path_table, interfaces, transport_enabled, path_table_dirty, .. } = state;
+    let interfaces: HashMap<&str, &InterfaceStub> = interfaces.iter().map(|i| (i.name.as_str(), i)).collect();
+    let mut without_route = Vec::new();
+    for (destination_hash, routes) in path_table.iter_mut() {
+        let before = routes.len();
+        routes.retain(|route| {
+            let interface = route.receiving_interface.as_deref().and_then(|name| interfaces.get(name).copied());
+            route_is_live(route, interface, *transport_enabled, now)
+        });
+        if routes.is_empty() {
+            without_route.push(destination_hash.clone());
+        } else if routes.len() != before {
+            *path_table_dirty = true;
+        }
+    }
+    without_route
 }
 
 /// Whether an announce is a NEW EMISSION for its destination, and so may be
@@ -9045,6 +9080,7 @@ pub(crate) mod tests {
                 expires: now() + 3600.0,
                 receiving_interface: Some("dead-iface".to_string()),
                 packet_hash: vec![0xAB; crate::identity::HASHLENGTH / 8],
+                ..Default::default()
             });
             state.path_table.insert(dest_hash.clone(), deque);
         }
@@ -9635,6 +9671,7 @@ pub(crate) mod tests {
             admit_route(deque, PathEntry {
                 timestamp: now(), next_hop: next_hop.clone(), hops: 2, expires,
                 receiving_interface: Some(old_iface.to_string()), packet_hash: vec![1; 32],
+                ..Default::default()
             });
             Transport::record_tunnel_path(&mut state, Some(old_iface), &dest, &next_hop, 2, expires, Some(vec![7; 10]), &[1; 32]);
             let entry = state.tunnels.get(&tunnel_id).expect("tunnel");
@@ -9831,6 +9868,7 @@ pub(crate) mod tests {
                 expires: now() + 3600.0,
                 receiving_interface: Some(outbound_iface_name.to_string()),
                 packet_hash: Vec::new(),
+                ..Default::default()
             });
             state.path_table.insert(dest_hash.clone(), deque);
         }
@@ -10375,6 +10413,7 @@ pub(crate) mod tests {
             expires: now_ts + 3600.0,
             receiving_interface: Some(iface.to_string()),
             packet_hash: vec![hops; 32],
+            ..Default::default()
         };
         let mut table: HashMap<Vec<u8>, VecDeque<PathEntry>> = HashMap::new();
         table.insert(dest.clone(), VecDeque::from(vec![route("MichMesh", 1), route("rns.sofia", 2)]));
@@ -12917,6 +12956,7 @@ pub(crate) mod tests {
             expires: now_ts + DESTINATION_TIMEOUT,
             receiving_interface,
             packet_hash: vec![0xAB; 16],
+            ..Default::default()
         }
     }
 
@@ -14050,6 +14090,7 @@ pub(crate) mod tests {
                 expires: 0.0,
                 receiving_interface: Some(ROUTE_A.to_string()),
                 packet_hash: Vec::new(),
+                ..Default::default()
             };
             let routes: VecDeque<PathEntry> = vec![route].into();
             let seen: VecDeque<[u8; RANDOM_BLOB_LEN]> = vec![EmissionFixture::blob(1, 1000)].into();
@@ -14405,6 +14446,172 @@ pub(crate) mod tests {
                 "a recursive path request must be dropped while the interface is inside its \
                  announce cap window (RNS/Transport.py request_path, recursive=True)"
             );
+        }
+    }
+
+    // ── Reference conformance: routes nobody uses, announces nobody reads ──
+    mod route_life_tests {
+        use super::*;
+        use crate::network_stamps::tests::{bytes, STOCK_ADDRESS, STOCK_ANNOUNCE};
+
+        const ROUTE: &str = "route-life-route";
+        const ASKER: &str = "route-life-asker";
+
+        fn route(hops: u8) -> PathEntry {
+            PathEntry {
+                next_hop: vec![1; 16],
+                hops,
+                expires: DESTINATION_TIMEOUT,
+                receiving_interface: Some(ROUTE.to_string()),
+                ..Default::default()
+            }
+        }
+
+        /// RNS 1.6.2's jobs() (RNS/Transport.py) removes a path never used
+        /// after 105 minutes, ten times that on a slow interface, and only on
+        /// a transport node. It also removes a neighbour's, which has no node
+        /// behind it that could forget it.
+        #[test]
+        fn a_route_never_used_ends_with_the_next_node_s() {
+            let over = |mode, bitrate| InterfaceStub { mode, bitrate, ..InterfaceStub::default() };
+            let ends = |route: &PathEntry, interface: &InterfaceStub, transport_enabled| {
+                let slow = UNUSED_PATH_LINGER * PATH_SLOW_LINGER_FACTOR;
+                let lives = |at| route_is_live(route, Some(interface), transport_enabled, at);
+                let end = [UNUSED_PATH_LINGER, ROAMING_PATH_TIME, slow, AP_PATH_TIME, DESTINATION_TIMEOUT]
+                    .into_iter()
+                    .find(|&end| !lives(end))
+                    .expect("every route ends");
+                assert!(lives(end - 1.0));
+                end
+            };
+            let full = over(InterfaceStub::MODE_FULL, None);
+            let used = PathEntry { used: true, ..route(2) };
+            assert_eq!(ends(&route(2), &full, true), UNUSED_PATH_LINGER);
+            assert_eq!(ends(&route(2), &over(InterfaceStub::MODE_FULL, Some(24_999.0)), true), 10.0 * UNUSED_PATH_LINGER);
+            assert_eq!(ends(&route(2), &over(InterfaceStub::MODE_FULL, Some(25_000.0)), true), UNUSED_PATH_LINGER);
+            assert_eq!(ends(&used, &full, true), DESTINATION_TIMEOUT);
+            assert_eq!(ends(&used, &over(InterfaceStub::MODE_ACCESS_POINT, None), true), AP_PATH_TIME);
+            assert_eq!(ends(&used, &over(InterfaceStub::MODE_ROAMING, None), true), ROAMING_PATH_TIME);
+            assert_eq!(ends(&route(1), &full, true), DESTINATION_TIMEOUT, "a neighbour's");
+            assert_eq!(ends(&route(2), &full, false), DESTINATION_TIMEOUT, "not on a transport node");
+        }
+
+        #[test]
+        fn a_new_announce_keeps_what_was_known_of_its_route() {
+            let mut routes = VecDeque::new();
+            let mut stamped_after = |hash: u8, stamped: bool| {
+                let packet_hash = vec![hash; 32];
+                let stamped = stamped.then(|| packet_hash.clone());
+                admit_route(&mut routes, PathEntry { packet_hash, stamped, ..route(2) });
+                routes[0].stamped.as_ref().map(|hash| hash[0])
+            };
+            assert_eq!(stamped_after(1, true), Some(1));
+            assert_eq!(stamped_after(2, false), Some(1), "sent in both forms");
+            assert_eq!(stamped_after(2, false), Some(1), "another copy");
+            assert_eq!(stamped_after(3, true), Some(3));
+            assert_eq!(stamped_after(4, false), Some(3));
+            assert_eq!(stamped_after(5, false), None, "its sender makes no stamps any more");
+
+            routes[0].used = true;
+            admit_route(&mut routes, route(3));
+            admit_route(&mut routes, PathEntry { next_hop: vec![2; 16], ..route(2) });
+            let used: Vec<bool> = routes.iter().map(|route| route.used).collect();
+            assert_eq!(used, [false, true], "the way through another node is a route of its own");
+        }
+
+        /// A transport node takes an address's stamped announce and then one
+        /// without a stamp. A request with a stamp is answered with the first
+        /// and any other with the second, and a packet passed on along the
+        /// route keeps it for longer than 105 minutes.
+        #[test]
+        fn an_address_that_announces_in_both_forms() {
+            let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let _restore = ReceiptStateRestore::new();
+            let _interfaces = InterfacesRestore::new();
+            let own = Identity::new(true);
+            let own_hash = own.hash.clone().expect("identity hash");
+            let was_transport = {
+                let mut state = TRANSPORT.lock().unwrap();
+                state.identity = Some(own);
+                std::mem::replace(&mut state.transport_enabled, true)
+            };
+            register_test_iface(ROUTE, true, None);
+            register_test_iface(ASKER, true, None);
+            let address = bytes(STOCK_ADDRESS);
+            let single = (DestinationType::Single as u8) << 2;
+            let frame = |flags: u8, transport_id: &[u8], data: &[u8]| {
+                let flags = (crate::packet::HEADER_2 << 6) | (MODE_TRANSPORT << 4) | single | flags;
+                [&[flags, 1][..], transport_id, &address, &[crate::packet::NONE], data].concat()
+            };
+            let first_route = || TRANSPORT.lock().unwrap().path_table[&address][0].clone();
+
+            let with_ratchet = crate::packet::FLAG_SET << 5;
+            let stamped = frame(with_ratchet | ANNOUNCE, &[1; 16], &bytes(STOCK_ANNOUNCE));
+            assert!(Transport::inbound(stamped.clone(), Some(ROUTE.to_string())));
+            let learned = first_route();
+            assert_eq!((learned.hops, learned.used), (2, false));
+            assert_eq!(learned.stamped, Some(learned.packet_hash.clone()));
+
+            // Cut off the stamp. Its signature no longer fits, so it goes into
+            // the cache and the table by hand.
+            let mut unstamped = Packet::new(None, Vec::new(), 0, 0, BROADCAST, crate::packet::HEADER_1, None, None, false, 0);
+            unstamped.raw = stamped[..stamped.len() - crate::network_stamps::ANNOUNCE_EXTENSION_LEN].to_vec();
+            unstamped.receiving_interface = Some(ROUTE.to_string());
+            assert!(unstamped.unpack());
+            Transport::cache(&unstamped, true, Some("announce".to_string()));
+            {
+                let mut state = TRANSPORT.lock().unwrap();
+                let packet_hash = unstamped.packet_hash.clone().expect("packet hash");
+                let routes = state.path_table.get_mut(&address).expect("the route");
+                admit_route(routes, PathEntry { packet_hash, stamped: None, ..learned.clone() });
+            }
+            Transport::clean_announce_cache();
+
+            // The asker passes both on, back to this node as well.
+            for mut echo in [stamped, unstamped.raw.clone()].map(|raw| {
+                let mut echo = Packet::new(None, Vec::new(), 0, 0, BROADCAST, crate::packet::HEADER_1, None, None, false, 0);
+                echo.raw = raw;
+                echo
+            }) {
+                assert!(echo.unpack());
+                echo.receiving_interface = Some(ASKER.to_string());
+                Transport::cache(&echo, true, Some("announce".to_string()));
+            }
+
+            let answered_with_stamp = |extension: &[u8]| {
+                let request = [&address[..], &[3; 16], &Identity::get_random_hash(), extension].concat();
+                let mut packet = Packet::new(None, request.clone(), DATA, crate::packet::NONE, BROADCAST,
+                    crate::packet::HEADER_1, None, None, false, 0);
+                packet.receiving_interface = Some(ASKER.to_string());
+                Transport::path_request_handler(&request, &packet);
+                let entry = TRANSPORT.lock().unwrap().announce_table.remove(&address).expect("an answer");
+                match entry.get(IDX_AT_PACKET) {
+                    Some(AnnounceEntryValue::Packet(answer)) => {
+                        assert_eq!(answer.receiving_interface.as_deref(), Some(ROUTE), "else it would not go out to the asker");
+                        crate::network_stamps::ends_in_stamp(&answer.raw)
+                    }
+                    other => panic!("packet slot holds {:?}", other),
+                }
+            };
+            TRANSPORT.lock().unwrap().announce_table.remove(&address);
+            assert!(answered_with_stamp(&[&[0xC1, 0x00][..], &[8; 14]].concat()));
+            assert!(!answered_with_stamp(&[&[0xC1, 0xFF][..], &[0; 14]].concat()));
+            assert!(!answered_with_stamp(&[]));
+
+            let lapsed_at = |at: f64| cull_routes(&mut TRANSPORT.lock().unwrap(), at).contains(&address);
+            let late = first_route().timestamp + UNUSED_PATH_LINGER;
+            assert!(!first_route().used, "a request for the path is no use of it");
+            assert!(!lapsed_at(late - 1.0));
+            Transport::inbound(frame(DATA, &own_hash, &[9; 100]), Some(ASKER.to_string()));
+            assert!(first_route().used);
+            assert!(!lapsed_at(late));
+            TRANSPORT.lock().unwrap().path_table.get_mut(&address).expect("the route")[0].used = false;
+            assert!(lapsed_at(now() + UNUSED_PATH_LINGER));
+
+            let mut state = TRANSPORT.lock().unwrap();
+            state.path_table.remove(&address);
+            state.path_random_blobs.remove(&address);
+            state.transport_enabled = was_transport;
         }
     }
 
@@ -14958,10 +15165,18 @@ mod reannounce_cadence_tests {
 /// `MAX_PATHS_PER_DEST` by evicting the worst route — most hops first, oldest
 /// among equals — so a short direct route is never displaced by longer copies
 /// of the same announce that arrive later.
-pub(crate) fn admit_route(deque: &mut VecDeque<PathEntry>, new_entry: PathEntry) {
-    deque.retain(|e| {
-        e.receiving_interface != new_entry.receiving_interface || e.next_hop != new_entry.next_hop
-    });
+///
+/// What the replaced entry knew of the route goes on: whether it was used, as
+/// in RNS 1.6.2, and the stamped announce that came just before this one, if
+/// this one has no stamp.
+pub(crate) fn admit_route(deque: &mut VecDeque<PathEntry>, mut new_entry: PathEntry) {
+    if let Some(replaced) = deque.iter().position(|e| e.is_same_route(&new_entry)).and_then(|at| deque.remove(at)) {
+        new_entry.used |= replaced.used;
+        let same_announce = replaced.packet_hash == new_entry.packet_hash;
+        if new_entry.stamped.is_none() && (same_announce || replaced.stamped.as_ref() == Some(&replaced.packet_hash)) {
+            new_entry.stamped = replaced.stamped;
+        }
+    }
     deque.push_front(new_entry);
     while deque.len() > MAX_PATHS_PER_DEST {
         let worst = deque
@@ -14993,6 +15208,7 @@ mod route_eviction_tests {
             expires: ts + 1_000_000.0,
             receiving_interface: Some(iface.to_string()),
             packet_hash: vec![0u8; 32],
+            ..Default::default()
         }
     }
 

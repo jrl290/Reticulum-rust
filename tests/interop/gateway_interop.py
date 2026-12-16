@@ -23,12 +23,17 @@ settings. A connection marked x can be cut:
      for the path to far. The gateway passes near's question on, stamp and all.
   6  near asks for an unknown address with a tag of 10 bytes, as PHP nodes did,
      and the gateway passes that on as a request of a length RNS 1.6 knows.
-  7  near sends the announce of an address that isn't its own, as an RFed node
+  7  near announces with a stamp and again without one, as an RFed node does
+     that devices on RNS 1.5 look for too. node asks for the path afterwards,
+     and the gateway answers it with the announce that has a stamp.
+  8  near sends the announce of an address that isn't its own, as an RFed node
      does for a Distro, and the same one again 106 minutes later. RNS 1.6 has
      forgotten the unused path by then, and learns it again.
+  9  far has sent one as well, and nobody used that path either. near asks for
+     it, and the gateway has forgotten it as node has, and asks node.
 
 Exit 0 only if every step passes and no stock end counted a protocol violation.
-macOS only, for the clock of the last step.
+macOS only, for the clock of the last two steps.
 """
 import os
 import shutil
@@ -52,6 +57,17 @@ def tell_violations():
         return violation(self, *args, **kwargs)
 
     Interface.protocol_violation = told
+
+
+def forget(address):
+    import RNS
+    RNS.Transport.expire_path(address)
+    RNS.Transport.path_table.pop(address, None)
+
+
+def ask(address):
+    import RNS
+    emit(f"@@{'PATH' if RNS.Transport.await_path(address, timeout=10) else 'NOPATH'} {address.hex()}")
 
 
 def node(config_dir):
@@ -81,6 +97,9 @@ def node(config_dir):
         words = line.split()
         if words[0] == "HAS":
             emit(f"@@{'PATH' if RNS.Transport.has_path(bytes.fromhex(words[1])) else 'NOPATH'} {words[1]}")
+        elif words[0] == "ASK":
+            forget(bytes.fromhex(words[1]))
+            ask(bytes.fromhex(words[1]))
         elif words[0] == "QUIT":
             os._exit(0)
 
@@ -124,6 +143,13 @@ def peer(config_dir):
         words = line.split()
         if words[0] == "ANNOUNCE":
             own.announce()
+        elif words[0] == "BOTH":
+            own.announce()
+            time.sleep(1)
+            RNS.Transport.STAMP_DESTINATIONS = False
+            own.announce()
+            RNS.Transport.STAMP_DESTINATIONS = True
+            emit("@@BOTH")
         elif words[0] == "DISTRO":
             handed_in = handed_in or distro.announce(send=False).data
             to = RNS.Destination(distro.identity, RNS.Destination.OUT, RNS.Destination.SINGLE, "interop", "distro")
@@ -137,11 +163,9 @@ def peer(config_dir):
                        header_type=RNS.Packet.HEADER_1).send()
             emit(f"@@SHORT {data[:16].hex()}")
         elif words[0] == "PATH":
-            found = RNS.Transport.await_path(bytes.fromhex(words[1]), timeout=10)
-            emit(f"@@{'PATH' if found else 'NOPATH'} {words[1]}")
+            ask(bytes.fromhex(words[1]))
         elif words[0] == "FORGET":
-            RNS.Transport.expire_path(bytes.fromhex(words[1]))
-            RNS.Transport.path_table.pop(bytes.fromhex(words[1]), None)
+            forget(bytes.fromhex(words[1]))
             emit(f"@@FORGOTTEN {words[1]}")
         elif words[0] == "LINK":
             send(bytes.fromhex(words[1]), words[2])
@@ -286,6 +310,16 @@ def run(rnsd, work):
                     raise Fail(f"{what}: not within {ceiling} s")
                 time.sleep(0.5)
 
+        near.send("BOTH")
+        near.expect(r"^@@BOTH$", "near announces in both forms")
+        time.sleep(2)       # the gateway passes an announce on within half a second
+        stock.send(f"ASK {near_dest}")
+        if stock.expect(rf"^@@(PATH|NOPATH) {near_dest}$", "node asks for the path to near", 15).group(1) != "PATH":
+            raise Fail("node got no announce that it takes")
+        step("a node gets the form of an announce that it takes")
+
+        far.send("DISTRO")
+        unused = far.expect(r"^@@DISTRO (\S+)$", "the announce of far's Distro", STAMP_CEILING_S).group(1)
         near.send("DISTRO")
         distro = near.expect(r"^@@DISTRO (\S+)$", "the Distro's announce", STAMP_CEILING_S).group(1)
         becomes(True, distro, "node hears of the Distro", 15)
@@ -297,6 +331,15 @@ def run(rnsd, work):
         near.send("DISTRO")
         becomes(True, distro, "node hears of the Distro again", 15)
         step("a repeated announce goes out again after 106 minutes")
+
+        time.sleep(6)       # the gateway goes through its paths every 5 s
+        near.send(f"FORGET {unused}")
+        near.expect(rf"^@@FORGOTTEN {unused}$", "near has no path to far's Distro")
+        near.send(f"PATH {unused}")
+        logged = bytes.fromhex(unused).hex(":")
+        gateway.expect(rf"discover unknown path to \S*{logged}", "the gateway asks for a path nobody used", 10)
+        near.expect(rf"^@@{'NOPATH' if checks else 'PATH'} {unused}$", "near hears what node knows", 15)
+        step("a path that nobody used is asked for again")
 
         # RNS 1.5.2 takes a request with a stamp, as 1.6 sends it too, but counts one.
         told = [f"{p.name}: {line}" for p in (stock, near, far) for line in p.between(0, p.mark(), r"^@@VIOLATION ")]
