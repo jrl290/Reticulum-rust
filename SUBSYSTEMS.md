@@ -153,9 +153,11 @@ the refresh sweep inside `Transport::jobs()`)
   sweep waits `UP_EDGE_GATHER_SECS` for interfaces that come up together.
 - **What the nodes take.** An RNS 1.6 node takes six announces of an
   address that come less than an hour apart, refuses the next, and takes
-  none until an hour after the last. `src/own_announces.rs` keeps that count
-  for each connection, and an announce the node would refuse waits until it
-  wouldn't, the application's own included. The counts are kept in storage:
+  none until an hour after the last. A few minutes later it has dropped the
+  count and takes six again. `src/own_announces.rs` keeps that count for each
+  connection, and an announce the node would refuse waits until 65 minutes
+  after the last, the application's own included. One without a network stamp
+  counts for nothing, since the node drops it. The counts are kept in storage:
   an app closed and started again within ten minutes announces nothing.
   Default guidance: 65 minutes for IN/SINGLE peer destinations. RNS counts
   an announce within an hour of the last one against the address. After

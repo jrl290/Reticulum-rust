@@ -37,9 +37,11 @@
 //! off, and past five the node takes none until an hour after the last it took.
 //! An announce it refuses makes no path, so nobody behind that node reaches the
 //! address until the next. The same count is kept here for each connection, and
-//! an announce the node would refuse waits until it wouldn't: a port of
+//! an announce the node would refuse waits until the node has dropped its count,
+//! up to five minutes after that hour, and takes six again. This is a port of
 //! AnnounceRateTable in Mark Qvist's RNS 1.6.2 (Storage.py), with the defaults
-//! of Interface.py.
+//! of Interface.py. One without a network stamp counts for nothing: an RNS 1.6
+//! node drops it, and an older one has no limit unless it is given one.
 //!
 //! RNS sends one announce on all of its interfaces. Nodes pass it on to each
 //! other and know it when they hear it again, so it counts once. Separate
@@ -59,6 +61,7 @@ use std::sync::{Mutex, MutexGuard};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
+use crate::network_stamps::ends_in_stamp;
 use crate::transport::{now, spawn_transport_task, LOST_CONNECTION_MEMORY_SECS, OWN_ANNOUNCE_SPACING_SECS};
 use crate::{log, LOG_WARNING};
 
@@ -70,10 +73,10 @@ pub const TARGET_SECS: f64 = 3600.0 + 60.0;
 /// How many may count against it (Interface.DEFAULT_AR_GRACE).
 const GRACE: u32 = 5;
 
-/// A node drops a count an hour after the last announce it took. It looks
-/// through 1024 addresses every five seconds (Transport.jobs), so through
-/// 60,000 in the five minutes more.
-const COUNT_KEPT_SECS: f64 = 3600.0 + 5.0 * 60.0;
+/// A node drops a count an hour after the last announce it took
+/// (Transport.RATE_TABLE_RETAIN). It looks through 1024 addresses every five
+/// seconds, so through 60,000 in the five minutes more.
+pub const COUNT_KEPT_SECS: f64 = 3600.0 + 5.0 * 60.0;
 
 /// Where an announce's data starts in a packet with one address: after the
 /// flags, the hops, the address and the context.
@@ -180,6 +183,13 @@ impl Address {
         };
         self.last.as_ref().filter(fits)
     }
+
+    /// Whether `announce`, or its data, is one without a stamp that follows one
+    /// with it, for older programs (`Destination::answers_as_asked`). Nothing
+    /// here changes by it: a connection that comes up is to carry the other.
+    fn is_for_older(&self, announce: &[u8]) -> bool {
+        !ends_in_stamp(announce) && self.last.as_ref().is_some_and(|last| ends_in_stamp(&last.data))
+    }
 }
 
 #[derive(Default)]
@@ -204,6 +214,9 @@ impl OwnAnnounces {
     /// A new announce of `address` was made.
     pub(crate) fn made(&mut self, address: &[u8], data: &[u8], ratchet: bool, now: f64) {
         let entry = self.addresses.entry(address.to_vec()).or_default();
+        if entry.is_for_older(data) {
+            return;
+        }
         entry.last = Some(Made { data: data.to_vec(), ratchet, at: now });
         entry.waits_on.clear();
     }
@@ -243,12 +256,15 @@ impl OwnAnnounces {
 
     // ── When it may go out ──────────────────────────────────────────────────
 
-    /// When the node behind `interface` takes the announce `packet` of
-    /// `address`: a time gone by, or an hour after the last it heard.
+    /// When the node behind `interface` is to get the announce `packet` of
+    /// `address`: a time gone by, or when it has dropped the count it has now.
     pub(crate) fn open_at(&self, address: &[u8], interface: &str, packet: &[u8]) -> f64 {
+        if !ends_in_stamp(packet) {
+            return 0.0;
+        }
         match self.addresses.get(address).and_then(|entry| entry.on.get(interface)) {
             Some(connection) if connection.too_soon >= GRACE && connection.node_has != which_packet(packet) => {
-                connection.heard_at + TARGET_SECS
+                connection.heard_at + COUNT_KEPT_SECS
             }
             _ => 0.0,
         }
@@ -276,20 +292,28 @@ impl OwnAnnounces {
     pub(crate) fn sent(&mut self, address: &[u8], interface: &str, packet: &[u8], now: f64) {
         let Some(which) = which_packet(packet) else { return };
         let entry = self.addresses.entry(address.to_vec()).or_default();
-        entry.on.retain(|_, connection| connection.is_kept(now));
-        entry.waits_on.remove(interface);
         if entry.out.map(|(out, _)| out) != Some(which) {
             entry.out = Some((which, now));
         }
+        if entry.is_for_older(packet) {
+            return;
+        }
+        entry.on.retain(|_, connection| connection.is_kept(now));
+        entry.waits_on.remove(interface);
         entry.on.entry(interface.to_string()).or_default();
-        // Nodes pass it on to each other, so each that doesn't have it may hear
-        // it now.
-        for connection in entry.on.values_mut().filter(|connection| connection.node_has != Some(which)) {
-            connection.node_hears(which, now);
+        let counts = ends_in_stamp(packet);
+        if counts {
+            // Nodes pass it on to each other, so each that doesn't have it may
+            // hear it now.
+            for connection in entry.on.values_mut().filter(|connection| connection.node_has != Some(which)) {
+                connection.node_hears(which, now);
+            }
         }
         let Some(connection) = entry.on.get_mut(interface) else { return };
-        // Where no other node had passed it on, this one takes it only now.
-        connection.heard_at = now;
+        if counts {
+            // Where no other node had passed it on, this one takes it only now.
+            connection.heard_at = now;
+        }
         connection.carried = Some(which);
         connection.at = now;
         connection.up_until = None;
@@ -306,7 +330,8 @@ impl OwnAnnounces {
 
     /// The connection `interface` is back. A node `forgets` the addresses behind
     /// a lost TCP connection after ten minutes, and those behind a radio only
-    /// with their paths.
+    /// with their paths. Written at once: an app that is opened for a minute
+    /// every few minutes is not to find that it was last up an hour ago.
     pub(crate) fn back(&mut self, interface: &str, forgets: bool, now: f64) {
         for connection in self.addresses.values_mut().filter_map(|entry| entry.on.get_mut(interface)) {
             let Some(until) = connection.up_until.take() else { continue };
@@ -315,6 +340,7 @@ impl OwnAnnounces {
                 connection.node_has = None;
             }
         }
+        self.write_soon();
     }
 
     // ── Storage ─────────────────────────────────────────────────────────────
@@ -391,15 +417,20 @@ mod tests {
     use super::*;
 
     const ADDRESS: &[u8] = &[7; 16];
-    const SAYS: &[u8] = b"a name";
+    /// App data and a network stamp.
+    const SAYS: &[u8] = b"a name\xc1\x00..............\x00\x00";
 
     /// The data of the `n`th announce, and its packet.
     fn announce(n: u32) -> (Vec<u8>, Vec<u8>) {
+        announce_that_says(n, SAYS)
+    }
+
+    fn announce_that_says(n: u32, says: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let mut data = vec![0; RANDOM_HASH_AT];
         data.extend_from_slice(&[0; 6]);
         data.extend_from_slice(&n.to_be_bytes());
         data.extend_from_slice(&[0; 64]);
-        data.extend_from_slice(SAYS);
+        data.extend_from_slice(says);
         let packet = [&[0; DATA_AT][..], &data].concat();
         (data, packet)
     }
@@ -459,7 +490,7 @@ mod tests {
     /// Months of an app that is opened and closed as people do, with servers
     /// that are linked to each other and servers that are not: no server ever
     /// refuses what its connection carries, and no announce waits for longer
-    /// than an hour.
+    /// than it keeps a count.
     #[test]
     fn no_node_refuses_an_announce() {
         for (seed, linked) in (0..40).flat_map(|seed| [(seed, true), (seed, false)]) {
@@ -516,14 +547,14 @@ mod tests {
                 }
             }
             assert!(taken > 500, "seed {seed}: only {taken} went out");
-            assert!(waited <= TARGET_SECS, "seed {seed}: one waited {waited} s");
+            assert!(waited <= COUNT_KEPT_SECS, "seed {seed}: one waited {waited} s");
         }
     }
 
     /// One announce on three connections counts once, and one for each of them
     /// counted three times: a node took six, so the second round was refused.
     #[test]
-    fn six_in_a_row_go_out_and_the_seventh_waits_an_hour() {
+    fn six_in_a_row_go_out_and_the_seventh_waits_until_they_are_forgotten() {
         let mut own = OwnAnnounces::default();
         let mut now = 1_000_000.0;
         for n in 0..6 {
@@ -539,18 +570,28 @@ mod tests {
         let (data, packet) = announce(6);
         own.made(ADDRESS, &data, false, now);
         for name in ["a", "b", "c"] {
-            assert_eq!(own.open_at(ADDRESS, name, &packet), last_at + TARGET_SECS, "on {name}");
+            assert_eq!(own.open_at(ADDRESS, name, &packet), last_at + COUNT_KEPT_SECS, "on {name}");
         }
         assert_eq!(own.open_at(ADDRESS, "a new one", &packet), 0.0, "a node that has heard none");
         assert_eq!(own.open_at(&[8; 16], "a", &packet), 0.0, "another address");
         // The last one is no news to them, whenever it goes out again.
         assert_eq!(own.open_at(ADDRESS, "a", &announce(5).1), 0.0);
-        // An hour later it goes, and one more after it.
-        now = last_at + TARGET_SECS;
-        own.sent(ADDRESS, "a", &packet, now);
+        // Then it goes, and five more after it.
+        now = last_at + COUNT_KEPT_SECS;
+        for n in 6..12 {
+            assert!(own.open_at(ADDRESS, "a", &announce(n).1) <= now, "announce {n}");
+            own.sent(ADDRESS, "a", &announce(n).1, now);
+        }
+        assert_eq!(own.open_at(ADDRESS, "a", &announce(12).1), now + COUNT_KEPT_SECS);
+        // One that comes just past the hour takes one off the count.
+        let mut own = OwnAnnounces::default();
+        for n in 0..6 {
+            own.sent(ADDRESS, "a", &announce(n).1, now);
+        }
+        own.sent(ADDRESS, "a", &announce(6).1, now + TARGET_SECS);
         assert_eq!(own.open_at(ADDRESS, "a", &announce(7).1), 0.0);
-        own.sent(ADDRESS, "a", &announce(7).1, now + 60.0);
-        assert!(own.open_at(ADDRESS, "a", &announce(8).1) > now + 60.0);
+        own.sent(ADDRESS, "a", &announce(7).1, now + TARGET_SECS);
+        assert!(own.open_at(ADDRESS, "a", &announce(8).1) > now + TARGET_SECS);
     }
 
     /// A connection that comes up carries the announce the others have. Where
@@ -596,6 +637,35 @@ mod tests {
         assert!(own.has_last(ADDRESS, "a"));
     }
 
+    /// One without a stamp goes out whenever it is made and counts for nothing.
+    /// Where it follows one with a stamp, that one stays the last.
+    #[test]
+    fn an_announce_without_a_stamp_counts_for_nothing() {
+        let mut own = OwnAnnounces::default();
+        let now = 1_000_000.0;
+        for n in 0..20 {
+            let (data, packet) = announce_that_says(n, b"a name");
+            own.made(ADDRESS, &data, false, now);
+            assert_eq!(own.open_at(ADDRESS, "a", &packet), 0.0, "announce {n}");
+            own.sent(ADDRESS, "a", &packet, now);
+            assert!(own.has_last(ADDRESS, "a"));
+        }
+        for n in 20..26 {
+            let (data, packet) = announce(n);
+            own.made(ADDRESS, &data, false, now);
+            assert_eq!(own.open_at(ADDRESS, "a", &packet), 0.0, "announce {n}");
+            own.sent(ADDRESS, "a", &packet, now);
+            let (bare, packet) = announce_that_says(n + 100, b"a name");
+            own.made(ADDRESS, &bare, false, now);
+            own.sent(ADDRESS, "a", &packet, now);
+            assert!(own.is_on_its_way(ADDRESS, &packet, now));
+            assert!(own.has_last(ADDRESS, "a"));
+            assert_eq!(own.to_repeat(ADDRESS, SAYS, false, "b", now), Some(data));
+        }
+        assert_eq!(own.open_at(ADDRESS, "a", &announce(26).1), now + COUNT_KEPT_SECS);
+        assert_eq!(own.open_at(ADDRESS, "a", &announce_that_says(126, b"a name").1), 0.0);
+    }
+
     /// Where a connection doesn't have the announce that is going out on
     /// another, it doesn't wait for its turn.
     #[test]
@@ -628,7 +698,7 @@ mod tests {
 
         let mut own = OwnAnnounces { addresses: read(&kept).expect("read"), file: None };
         assert_eq!(own.addresses.len(), 1, "a count that no node has any more is dropped");
-        assert_eq!(own.open_at(ADDRESS, "a", &announce(7).1), now + 60.0 + TARGET_SECS, "a's node may have heard b's");
+        assert_eq!(own.open_at(ADDRESS, "a", &announce(7).1), now + 60.0 + COUNT_KEPT_SECS, "a's node may have heard b's");
         assert!(!own.has_last(ADDRESS, "b"), "not before it is back");
         own.back("b", true, now + 300.0 + 590.0);
         assert!(own.has_last(ADDRESS, "b"));

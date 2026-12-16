@@ -301,6 +301,12 @@ pub fn announce_extension(
     Some(extension)
 }
 
+/// Whether an announce, or its data, ends in a network stamp. It looks at the
+/// marker only, so it is for what this process has made itself.
+pub(crate) fn ends_in_stamp(announce: &[u8]) -> bool {
+    announce.len().checked_sub(ANNOUNCE_EXTENSION_LEN).is_some_and(|at| announce[at..at + 2] == [EXTENSION_MARKER, 0])
+}
+
 /// Runs `then` once the address has its stamp: now, on this thread, if it has
 /// one or will get none, else on the thread that makes it. For an announce
 /// that should go out once and stamped, such as one over LoRa.
@@ -431,6 +437,12 @@ pub fn path_request_extension(destination_hash: &[u8], tag: &[u8]) -> Option<[u8
     extension[0] = EXTENSION_MARKER;
     extension[2..].copy_from_slice(&find_stamp(&[destination_hash, tag].concat(), PATH_REQUEST_VALUE, 1));
     Some(extension)
+}
+
+/// Whether the 16 bytes at the end of a path request hold a stamp. RNS 1.6
+/// puts 0xFF and zeros there when it passes on a request that came without one.
+pub(crate) fn is_request_stamp(extension: &[u8; REQUEST_EXTENSION_LEN]) -> bool {
+    extension[..2] == [EXTENSION_MARKER, 0]
 }
 
 // ── Link requests ───────────────────────────────────────────────────────────

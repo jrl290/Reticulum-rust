@@ -317,7 +317,9 @@ pub enum OwnAnnounce {
 impl InterfaceStub {
     /// Space our own announces on this interface. The first in a window goes
     /// out at once; the rest wait, in order, one per OWN_ANNOUNCE_SPACING_SECS.
-    /// A newer announce for a destination already waiting replaces it.
+    /// A newer announce for a destination already waiting replaces it, unless
+    /// only the one that waits has a network stamp: the newer one is then for
+    /// programs that can't read a stamp, and goes besides it.
     ///
     /// One that the node at the other end would refuse waits until it wouldn't
     /// (crate::own_announces), and holds up no other.
@@ -325,18 +327,20 @@ impl InterfaceStub {
         let others_wait = self.own_announce_queue.iter()
             .any(|(d, raw)| d.as_slice() != destination && self.own_announce_is_open(d, raw, now));
         let its_turn = now >= self.own_announce_allowed_at && !others_wait;
+        let replaces = |(d, waiting): &(Vec<u8>, Vec<u8>)| {
+            d.as_slice() == destination && (crate::network_stamps::ends_in_stamp(raw) || !crate::network_stamps::ends_in_stamp(waiting))
+        };
         if self.own_announce_is_open(destination, raw, now)
             && (its_turn || own_announces().is_on_its_way(destination, raw, now))
         {
-            self.own_announce_queue.retain(|(d, _)| d.as_slice() != destination);
+            self.own_announce_queue.retain(|entry| !replaces(entry));
             self.own_announce_allowed_at = now + OWN_ANNOUNCE_SPACING_SECS;
             return OwnAnnounce::Sent;
         }
-        if let Some(entry) = self.own_announce_queue.iter_mut().find(|(d, _)| d.as_slice() == destination) {
-            entry.1 = raw.to_vec();
-        } else {
-            self.own_announce_queue.push_back((destination.to_vec(), raw.to_vec()));
-        }
+        let at = self.own_announce_queue.iter().position(replaces);
+        self.own_announce_queue.retain(|entry| !replaces(entry));
+        let at = at.unwrap_or(self.own_announce_queue.len());
+        self.own_announce_queue.insert(at, (destination.to_vec(), raw.to_vec()));
         OwnAnnounce::Queued
     }
 
@@ -2773,6 +2777,9 @@ impl Transport {
                     .get(&destination_hash)
                     .and_then(|p| p.app_data.clone());
                 drop(state);
+                if dest.answers_as_asked && !extension.is_some_and(|e| crate::network_stamps::is_request_stamp(&e)) {
+                    dest.stamps_announces = false;
+                }
                 #[cfg(test)]
                 run_path_response_clone_hook();
                 log(
@@ -10362,6 +10369,35 @@ pub(crate) mod tests {
         assert!(iface.own_announce_queue.is_empty());
     }
 
+    /// One without a stamp leaves the one with a stamp where it waits. A newer
+    /// one with a stamp replaces both.
+    #[test]
+    fn an_announce_for_older_programs_goes_besides_the_one_that_waits() {
+        let mut iface = InterfaceStub { name: "besides".to_string(), online: true, ..InterfaceStub::default() };
+        let (now, address) = (1_000_000.0, [9; 16]);
+        let stamped = |n: u8| [&[n][..], &[0xC1, 0x00], &[0; 16]].concat();
+        assert_eq!(iface.admit_own_announce(&[1; 16], b"of another address", now), OwnAnnounce::Sent);
+        let mut waiting = |announce: &[u8]| {
+            assert_eq!(iface.admit_own_announce(&address, announce, now), OwnAnnounce::Queued);
+            iface.own_announce_queue.iter().map(|(_, raw)| raw.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(waiting(&[1]), [vec![1]]);
+        assert_eq!(waiting(&[2]), [vec![2]]);
+        assert_eq!(waiting(&stamped(3)), [stamped(3)]);
+        assert_eq!(waiting(&[4]), [stamped(3), vec![4]]);
+        assert_eq!(waiting(&[5]), [stamped(3), vec![5]]);
+        assert_eq!(waiting(&stamped(6)), [stamped(6)]);
+        assert_eq!(waiting(&[7]), [stamped(6), vec![7]]);
+        let next = |iface: &mut InterfaceStub, n: f64| iface.next_own_announce(now + n * OWN_ANNOUNCE_SPACING_SECS).map(|(_, raw)| raw);
+        assert_eq!(next(&mut iface, 1.0), Some(stamped(6)));
+        assert_eq!(next(&mut iface, 2.0), Some(vec![7]));
+        // One that goes out at once leaves it too.
+        assert_eq!(iface.admit_own_announce(&address, &stamped(8), now + 2.5 * OWN_ANNOUNCE_SPACING_SECS), OwnAnnounce::Queued);
+        iface.own_announce_allowed_at = 0.0;
+        assert_eq!(iface.admit_own_announce(&address, &[9], now), OwnAnnounce::Sent);
+        assert_eq!(iface.own_announce_queue.len(), 1);
+    }
+
     /// Through the transport: two own announces in the same second leave one
     /// interface one at a time, the second when the jobs release runs after
     /// the spacing, and both are recorded for the B22 period.
@@ -11248,6 +11284,10 @@ pub(crate) mod tests {
         let _ifaces_restore = InterfacesRestore::new();
         let wires = Wires::new(&["test-wait-tcp-a", "test-wait-tcp-b"]);
         let (often, seldom) = (publish("often"), publish("seldom"));
+        let _stamping = crate::network_stamps::tests::StampingFor::kept_announces();
+        for address in [&often, &seldom] {
+            crate::network_stamps::tests::keep_stamp(address, [7; 14]);
+        }
         wires.all_online(true);
         assert_eq!(wires.swept().0, [2, 2]);
         let mut announced = TRANSPORT.lock().unwrap().destinations.iter().find(|d| d.hash == often).cloned().expect("registered");
@@ -11274,7 +11314,7 @@ pub(crate) mod tests {
         assert_eq!(counts, [1, 1]);
         assert!(sent.iter().all(|raw| raw[2..18] == seldom[..]), "the other address");
 
-        announces_age(crate::own_announces::TARGET_SECS - 600.0 - 240.0 - 100.0);
+        announces_age(crate::own_announces::COUNT_KEPT_SECS - 600.0 - 240.0 - 100.0);
         Transport::jobs();
         let sent = wires.take();
         assert_eq!((sent[0].len(), &sent[0]), (1, &sent[1]), "the hour is over");
@@ -14411,6 +14451,34 @@ pub(crate) mod tests {
                 fixture.answers(), 1,
                 "own destinations are still answered — through the tagged, deduplicated path"
             );
+        }
+
+        /// An address that older programs look for, which can't read an
+        /// announce with a stamp, answers them without one.
+        #[test]
+        fn a_request_is_answered_as_it_was_asked() {
+            let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let fixture = Fixture::new();
+            let _stamping = crate::network_stamps::tests::StampingFor::kept_announces();
+            crate::network_stamps::tests::keep_stamp(&fixture.own_hash, [7; 14]);
+            let answers_with_stamp = |extension: &[u8]| {
+                fixture.captured.lock().unwrap().clear();
+                let request = [&fixture.own_hash[..], &Identity::get_random_hash(), &Identity::get_random_hash(), extension];
+                fixture.deliver(&request.concat());
+                let captured = fixture.captured.lock().unwrap();
+                assert_eq!(captured.len(), 1);
+                crate::network_stamps::ends_in_stamp(&captured[0])
+            };
+            let stamp = [&[0xC1, 0x00][..], &[8; 14]].concat();
+            let none_when_it_came = [&[0xC1, 0xFF][..], &[0; 14]].concat();
+            for extension in [&stamp[..], &none_when_it_came, &[]] {
+                assert!(answers_with_stamp(extension), "every request, for any other address");
+            }
+            TRANSPORT.lock().unwrap().destinations[0].answers_as_asked = true;
+            assert!(answers_with_stamp(&stamp));
+            assert!(!answers_with_stamp(&none_when_it_came));
+            assert!(!answers_with_stamp(&[]));
+            assert!(answers_with_stamp(&stamp), "the next again as it is asked");
         }
 
         #[test]

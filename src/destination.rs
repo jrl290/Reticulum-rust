@@ -240,6 +240,12 @@ pub struct Destination {
 	/// Whether its announces carry a network stamp, where this process makes
 	/// them (`crate::network_stamps`). On by default.
 	pub stamps_announces: bool,
+	/// Whether a path request that came without a stamp is answered without
+	/// one: for a destination that programs look for which can't read an
+	/// announce with a stamp. Off by default, since an RNS 1.5 node takes the
+	/// stamp off a request it passes on, and an RNS 1.6 device behind it would
+	/// drop the answer.
+	pub answers_as_asked: bool,
 	/// The ratchet state every clone of this destination shares (Python has
 	/// one live Destination object; Rust clones it into the router, into
 	/// Transport's registered copy and into the copies Transport announces
@@ -293,6 +299,7 @@ impl Clone for Destination {
 			ratchets_mirror_path: self.ratchets_mirror_path.clone(),
 			ratchets_frozen: self.ratchets_frozen,
 			stamps_announces: self.stamps_announces,
+			answers_as_asked: self.answers_as_asked,
 			ratchet_shared: Arc::clone(&self.ratchet_shared),
 			ratchet_generation: self.ratchet_generation,
 			enforce_ratchets: self.enforce_ratchets,
@@ -347,6 +354,7 @@ impl Default for Destination {
 			ratchets_mirror_path: None,
 			ratchets_frozen: false,
 			stamps_announces: true,
+			answers_as_asked: false,
 			ratchet_shared: Arc::new(Mutex::new(SharedRatchetState::default())),
 			ratchet_generation: 0,
 			enforce_ratchets: false,
@@ -548,6 +556,7 @@ impl Destination {
 			ratchets_mirror_path: None,
 			ratchets_frozen: false,
 			stamps_announces: true,
+			answers_as_asked: false,
 			ratchet_shared: Arc::new(Mutex::new(SharedRatchetState::default())),
 			ratchet_generation: 0,
 			enforce_ratchets: false,
@@ -647,6 +656,7 @@ impl Destination {
 			ratchets_mirror_path: None,
 			ratchets_frozen: false,
 			stamps_announces: true,
+			answers_as_asked: false,
 			ratchet_shared: Arc::new(Mutex::new(SharedRatchetState::default())),
 			ratchet_generation: 0,
 			enforce_ratchets: false,
