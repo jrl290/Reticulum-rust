@@ -11108,6 +11108,42 @@ pub(crate) mod tests {
         assert!(!sent.contains(&first), "another one");
     }
 
+    /// An announce for some of the interfaces is one for all of those too, and
+    /// the last one again where none of them has that (Destination::announce_on).
+    #[test]
+    fn named_interfaces_carry_the_same_announce() {
+        let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = ReceiptStateRestore::new();
+        let _ifaces_restore = InterfacesRestore::new();
+        let wires = Wires::new(&["test-named-tcp-a", "test-named-tcp-b", "test-named-tcp-c"]);
+        wires.all_online(true);
+        let mut destination = Destination::new_inbound(
+            Some(Identity::new(true)),
+            DestinationType::Single,
+            "own_announces".to_string(),
+            vec!["named".to_string()],
+        )
+        .expect("inbound destination");
+        let announce = |destination: &mut Destination, on: &[usize]| {
+            TRANSPORT.lock().unwrap().interfaces.iter_mut().for_each(|i| i.own_announce_allowed_at = 0.0);
+            let names: Vec<String> = on.iter().map(|&i| wires.names[i].clone()).collect();
+            destination.announce_on(Some(b"offline"), &names).unwrap();
+            let sent = wires.take();
+            assert!((0..3).all(|i| sent[i].len() == usize::from(on.contains(&i))));
+            let mut announces: Vec<Vec<u8>> = sent.into_iter().flatten().collect();
+            announces.dedup();
+            assert_eq!(announces.len(), 1, "one announce");
+            announces.remove(0)
+        };
+        let first = announce(&mut destination, &[0]);
+        assert_eq!(announce(&mut destination, &[1]), first, "the last one, which this one lacks");
+        let second = announce(&mut destination, &[2, 1]);
+        assert_ne!(second, first, "a new one for both, as one of them has the last one");
+        assert_eq!(announce(&mut destination, &[0]), second);
+        assert!(destination.announce_on(None, &[]).is_ok());
+        assert!(wires.take().iter().all(Vec::is_empty));
+    }
+
     /// Interfaces that come up together get the announce together.
     #[test]
     fn the_sweep_waits_for_interfaces_that_come_up_together() {

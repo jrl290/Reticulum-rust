@@ -2112,6 +2112,20 @@ mod tests {
         (Arc::new(Mutex::new(iface)), server_stream)
     }
 
+    /// What start_heartbeat_loop writes is two flags. A frame reader skips an
+    /// empty frame. RNS 1.6 counts anything shorter than a packet as a
+    /// protocol violation.
+    #[test]
+    fn the_heartbeat_is_an_empty_frame() {
+        let (iface, mut server) = make_connected_pair();
+        iface.lock().unwrap().process_outgoing(Vec::new()).unwrap();
+        iface.lock().unwrap().process_outgoing(vec![1, Hdlc::FLAG]).unwrap();
+        let mut got = [0u8; 7];
+        server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        server.read_exact(&mut got).unwrap();
+        assert_eq!(got, [Hdlc::FLAG, Hdlc::FLAG, Hdlc::FLAG, 1, Hdlc::ESC, Hdlc::FLAG ^ Hdlc::ESC_MASK, Hdlc::FLAG]);
+    }
+
     // ────────────────────────────────────────────────────────────────────
     // Test 1: Clone fd remains valid while original fd lives
     //

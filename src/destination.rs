@@ -811,11 +811,49 @@ impl Destination {
 			// as RNS sends it, counts once at a node that hears it from several.
 			last
 		} else {
-			let data = self.generate_announce_data(app_data, now, tag.clone())?;
-			own_announces().made(&self.hash, &data, self.announces_ratchet(), crate::transport::now());
-			data
+			self.new_announce(app_data)?
 		};
-		
+
+		let mut packet = self.announce_packet(announce_data, path_response, attached_interface)?;
+		if send {
+			packet.send()?;
+			Ok(None)
+		} else {
+			Ok(Some(packet))
+		}
+	}
+
+	/// Announces on each of `interfaces`, the same announce on all of them, as
+	/// RNS sends it. It is the last one again where none of them has that. The
+	/// error names the interfaces it couldn't be sent on.
+	pub fn announce_on(&mut self, app_data: Option<&[u8]>, interfaces: &[String]) -> Result<(), String> {
+		let last: Option<Vec<Vec<u8>>> = interfaces.iter().map(|name| self.announce_to_repeat(app_data, name)).collect();
+		let data = match last.and_then(|mut last| last.pop()) {
+			Some(last) => last,
+			None if interfaces.is_empty() => return Ok(()),
+			None => self.new_announce(app_data)?,
+		};
+		let mut unsent = Vec::new();
+		for name in interfaces {
+			let sent = self.announce_packet(data.clone(), false, Some(name.clone())).and_then(|mut packet| packet.send().map(|_| ()));
+			if let Err(e) = sent {
+				unsent.push(format!("{name}: {e}"));
+			}
+		}
+		if unsent.is_empty() { Ok(()) } else { Err(unsent.join(", ")) }
+	}
+
+	/// The data of a new announce, noted as the last one made.
+	fn new_announce(&mut self, app_data: Option<&[u8]>) -> Result<Vec<u8>, String> {
+		let now = crate::transport::now();
+		let data = self.generate_announce_data(app_data, now as u64, None)?;
+		own_announces().made(&self.hash, &data, self.announces_ratchet(), now);
+		Ok(data)
+	}
+
+	/// The announce packet with `announce_data`, for `attached_interface` or
+	/// for all of them.
+	fn announce_packet(&self, announce_data: Vec<u8>, path_response: bool, attached_interface: Option<String>) -> Result<Packet, String> {
 		// Determine context and context_flag
 		let identity = self.identity.as_ref()
 			.ok_or("Cannot announce destination without identity")?;
@@ -828,8 +866,7 @@ impl Destination {
 		// the length and would be misidentified as a ratchet.
 		let context_flag = if self.announces_ratchet() { FLAG_SET } else { FLAG_UNSET };
 		
-		// Create announce packet
-		let mut packet = Packet::new(
+		Ok(Packet::new(
 			Some(self.clone()),
 			announce_data,
 			crate::packet::ANNOUNCE,
@@ -840,15 +877,7 @@ impl Destination {
 			attached_interface,
 			false, // create_receipt
 			context_flag,
-		);
-		
-		// Send or return the packet
-		if send {
-			packet.send()?;
-			Ok(None)
-		} else {
-			Ok(Some(packet))
-		}
+		))
 	}
 	
 	/// The last announce of this destination, if `interface` is to carry that
