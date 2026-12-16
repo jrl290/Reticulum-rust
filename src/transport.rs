@@ -133,6 +133,14 @@ pub const PERSIST_RANDOM_BLOBS: usize = 32;
 /// announce from another copy of one already heard (RNS/Transport.py
 /// MAX_RANDOM_BLOBS). See `TransportState::path_random_blobs`.
 pub const MAX_RANDOM_BLOBS: usize = 64;
+/// How long after a destination's last rebroadcast an announce already heard
+/// is rebroadcast again, when it comes straight from its sender. RNS 1.6
+/// transport nodes forget a path nobody has used after 105 minutes
+/// (RNS 1.6.2 UNUSED_PATH_LINGER), and an RFed node repeats the announces of
+/// its Distros, which it can't make itself, so that they learn the path
+/// again. This node keeps the path for a week: it would take every repeat for
+/// a copy, and the nodes behind it would never hear one.
+pub const REPEAT_REBROADCAST_SECS: f64 = 105.0 * 60.0;
 /// An announce's random blob: 5 random bytes, then its emission time as a
 /// 5-byte big-endian count of seconds.
 pub const RANDOM_BLOB_LEN: usize = 10;
@@ -541,15 +549,13 @@ pub struct TransportState {
     /// Each announce carries a 10-byte random blob; we track seen blobs here
     /// to reject replays regardless of which path they arrived on.
     pub global_blobs: HashSet<Vec<u8>>,
-    /// Random blobs of the emissions this node has accepted as new, per
-    /// destination, oldest first, at most MAX_RANDOM_BLOBS each — the
-    /// `IDX_PT_RANDBLOBS` list of RNS/Transport.py's path table entry. It
-    /// decides one thing: whether an announce is a new emission and so may
-    /// be queued for rebroadcast (`announce_is_new_emission`). It is not
-    /// anti-replay (that is `global_blobs`) and it never gates path-table
-    /// admission. A destination's list lives and dies with its path-table
-    /// entry, so its size is bounded by the path table. Not persisted.
-    pub path_random_blobs: HashMap<Vec<u8>, VecDeque<[u8; RANDOM_BLOB_LEN]>>,
+    /// The announces this node has accepted as new, per destination. It
+    /// decides one thing: whether an announce may be queued for rebroadcast
+    /// (`announce_is_new_emission`, `repeat_is_due`). It is not anti-replay
+    /// (that is `global_blobs`) and it never gates path-table admission. A
+    /// destination's entry lives and dies with its path-table entry, so its
+    /// size is bounded by the path table. Not persisted.
+    pub path_random_blobs: HashMap<Vec<u8>, SeenAnnounces>,
     pub blackholed_identities: HashMap<Vec<u8>, BlackholeEntry>,
     pub discovery_path_requests: HashMap<Vec<u8>, DiscoveryPathRequest>,
     /// FIFO queue of recently-seen path-request tags (for eviction order).
@@ -742,6 +748,17 @@ pub enum PathEntryValue {
     RandomBlobs(Vec<Vec<u8>>),
     ReceivingInterface(Option<String>),
     PacketHash(Vec<u8>),
+}
+
+/// What a transport node remembers of the announces of one destination.
+#[derive(Default)]
+pub struct SeenAnnounces {
+    /// The random blobs of the emissions accepted as new, oldest first, at
+    /// most MAX_RANDOM_BLOBS: the `IDX_PT_RANDBLOBS` list of
+    /// RNS/Transport.py's path table entry.
+    pub blobs: VecDeque<[u8; RANDOM_BLOB_LEN]>,
+    /// When one was last queued for rebroadcast; 0 when none was.
+    pub rebroadcast_at: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -2645,6 +2662,12 @@ impl Transport {
                 return;
             }
         };
+
+        // RNS takes a shorter tag too, and passes it on as it is. But RNS 1.6
+        // holds a request whose tag isn't 16 bytes against the neighbour that
+        // sent it, and PHP nodes used to make tags of 8 and 10 bytes.
+        let mut tag_bytes = tag_bytes;
+        tag_bytes.resize(crate::reticulum::TRUNCATED_HASHLENGTH / 8, 0);
 
         // RNS/Transport.py:1847-1858 — destination_hash + tag is the only
         // loop suppression path requests have. It is checked against the
@@ -6585,7 +6608,7 @@ impl Transport {
                                 let now_ts = now();
                                 announce_is_new_emission(
                                     state.path_table.get(destination_hash.as_slice()),
-                                    state.path_random_blobs.get(destination_hash.as_slice()),
+                                    state.path_random_blobs.get(destination_hash.as_slice()).map(|seen| &seen.blobs),
                                     blob,
                                     packet.hops,
                                     |route| route_is_live(route, interfaces, now_ts),
@@ -6606,13 +6629,14 @@ impl Transport {
                         // destination starts a fresh list.
                         if is_new_emission {
                             if let Some(blob) = new_emission_blob {
-                                let blobs = state
+                                let seen = state
                                     .path_random_blobs
                                     .entry(destination_hash.clone())
-                                    .or_insert_with(VecDeque::new);
+                                    .or_default();
                                 if !destination_was_known {
-                                    blobs.clear();
+                                    *seen = SeenAnnounces::default();
                                 }
+                                let blobs = &mut seen.blobs;
                                 if !blobs.contains(&blob) {
                                     blobs.push_back(blob);
                                 }
@@ -6702,7 +6726,8 @@ impl Transport {
                         // of an emission already queued leaves its entry alone,
                         // which is also what lets the local-rebroadcast check
                         // above see our own retries. Its route was still
-                        // admitted above.
+                        // admitted above. The exception, which RNS doesn't
+                        // have: a sender's own repeat (REPEAT_REBROADCAST_SECS).
                         let announce_from_local_client = packet
                             .receiving_interface
                             .as_deref()
@@ -6710,10 +6735,18 @@ impl Transport {
                             .unwrap_or(false);
                         let rebroadcast_eligible = (state.transport_enabled || announce_from_local_client)
                             && packet.context != crate::packet::PATH_RESPONSE;
-                        if rebroadcast_eligible && !is_new_emission {
+                        let rebroadcast = is_new_emission
+                            || state
+                                .path_random_blobs
+                                .get(destination_hash.as_slice())
+                                .map_or(false, |seen| repeat_is_due(seen, packet.hops, now()));
+                        if rebroadcast_eligible && !rebroadcast {
                             crate::announce_log::count_rebroadcast_suppressed_seen();
                         }
-                        if rebroadcast_eligible && is_new_emission {
+                        if rebroadcast_eligible && rebroadcast {
+                            if let Some(seen) = state.path_random_blobs.get_mut(destination_hash.as_slice()) {
+                                seen.rebroadcast_at = now();
+                            }
                             let block_rebroadcasts = false;
                             let (initial_timeout, initial_retries) = if announce_from_local_client {
                                 (now(), PATHFINDER_R)
@@ -7983,6 +8016,13 @@ fn announce_is_new_emission(
     }
     let path_hops = routes.iter().map(|route| route.hops).min().unwrap_or(u8::MAX);
     hops > path_hops
+}
+
+/// Whether an announce already heard is rebroadcast again: it comes straight
+/// from its sender (`hops` counts this node), and nothing of its destination
+/// has been rebroadcast for REPEAT_REBROADCAST_SECS.
+fn repeat_is_due(seen: &SeenAnnounces, hops: u8, now: f64) -> bool {
+    hops <= 1 && now >= seen.rebroadcast_at + REPEAT_REBROADCAST_SECS
 }
 
 #[cfg(test)]
@@ -13938,6 +13978,37 @@ pub(crate) mod tests {
             assert_eq!(blob, EmissionFixture::blob(0x42, emitted - 600).to_vec());
         }
 
+        /// An RFed node's repeat of a Distro's announce: the same emission,
+        /// straight from its sender.
+        #[test]
+        fn a_senders_own_repeat_is_queued_again_after_105_minutes() {
+            let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let fx = EmissionFixture::new();
+            let emitted = now() as u64;
+            let data = fx.emission(0x61, emitted);
+            let last_rebroadcast = |ago: f64| {
+                TRANSPORT.lock().unwrap().path_random_blobs.get_mut(&fx.dest()).expect("known").rebroadcast_at = now() - ago;
+            };
+            fx.deliver(&data, ROUTE_A, RELAY_A, 0);
+            fx.finish_rebroadcasts();
+
+            last_rebroadcast(REPEAT_REBROADCAST_SECS - 60.0);
+            fx.deliver(&data, ROUTE_A, RELAY_A, 0);
+            assert!(fx.queued().is_none(), "too early: the nodes beyond still know the path");
+
+            last_rebroadcast(REPEAT_REBROADCAST_SECS);
+            fx.deliver(&data, ROUTE_B, RELAY_B, 2);
+            assert!(fx.queued().is_none(), "a copy that another node passes on is no repeat of the sender's");
+
+            fx.deliver(&data, ROUTE_A, RELAY_A, 0);
+            let (_, _, _, blob) = fx.queued().expect("the nodes beyond may have forgotten the path: queued again");
+            assert_eq!(blob, EmissionFixture::blob(0x61, emitted).to_vec());
+            fx.finish_rebroadcasts();
+
+            fx.deliver(&data, ROUTE_A, RELAY_A, 0);
+            assert!(fx.queued().is_none(), "once, and then not for another 105 minutes");
+        }
+
         #[test]
         fn culling_a_destination_forgets_its_emissions() {
             let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
@@ -14145,6 +14216,29 @@ pub(crate) mod tests {
                 "the forwarded path request must carry the ORIGINAL tag — destination_hash + tag \
                  is the only loop suppression path requests have"
             );
+        }
+
+        /// A PHP node's request with a tag of 10 bytes: RNS 1.6.2 wants 32, 48
+        /// or 64 bytes and counts anything else as our fault.
+        #[test]
+        fn a_short_tag_is_filled_up_before_the_request_is_passed_on() {
+            let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let fixture = Fixture::new(InterfaceStub::MODE_GATEWAY);
+            let own = Identity::new(true);
+            TRANSPORT.lock().unwrap().identity = Some(own.clone());
+            let unknown = Identity::get_random_hash();
+            let data = [&unknown[..], &[7; 16], &[9; 10]].concat();
+            let mut packet = Packet::new(
+                None, data.clone(), DATA, crate::packet::NONE, BROADCAST, crate::packet::HEADER_1, None, None, false, 0,
+            );
+            packet.receiving_interface = Some(REQ_IFACE.to_string());
+
+            Transport::path_request_handler(&data, &packet);
+
+            let expected = [&unknown[..], own.hash.as_ref().unwrap(), &[9; 10], &[0; 6]].concat();
+            let emitted = fixture.drain();
+            assert_eq!(emitted.len(), 1);
+            assert!(emitted[0].ends_with(&expected), "{:02x?}", emitted[0]);
         }
 
         /// The network stamp of a request is made over its tag, so both go
