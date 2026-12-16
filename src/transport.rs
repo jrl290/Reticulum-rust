@@ -1651,11 +1651,13 @@ impl Transport {
     /// Both are held to a minimum period per destination AND per interface
     /// since the last announce of that destination on that interface,
     /// whoever sent it: `refresh_interval`, or `AUTO_ANNOUNCE_HOLDOFF_SECS`
-    /// without one. A flapping interface therefore costs no more than the
-    /// refresh does, while an interface seen for the first time (roaming)
-    /// is announced on at once, and so is a TCP connection that was gone for
-    /// longer than its node remembers (LOST_CONNECTION_MEMORY_SECS). Announces
-    /// the application sends itself are never held; they start the period.
+    /// without one, and no less than `own_announces::TARGET_SECS`. A flapping
+    /// interface therefore costs no more than the refresh does, while an
+    /// interface seen for the first time (roaming) is announced on at once,
+    /// and so is a TCP connection that was gone for longer than its node
+    /// remembers (LOST_CONNECTION_MEMORY_SECS). Announces the application
+    /// sends itself start the period and are not held to it. All of them wait
+    /// while an RNS 1.6 node would refuse them (crate::own_announces).
     /// (The reference has no automatic announces at all;
     /// PARITY-AUDIT-1.5.2.md B22.)
     ///

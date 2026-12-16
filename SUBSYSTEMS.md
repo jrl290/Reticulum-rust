@@ -144,8 +144,19 @@ the refresh sweep inside `Transport::jobs()`)
   returns, inside the period too.
 - **Periodic refresh.** Every `refresh_interval` (per published dest)
   the destination is re-announced on every online non-access-point
-  interface, targeted per interface, with the `app_data` given to
-  `publish_destination` (or the destination's default app_data).
+  interface, with the `app_data` given to `publish_destination` (or the
+  destination's default app_data).
+- **One announce for all interfaces.** A new announce goes out on every
+  online interface at once, as RNS sends it. An interface that comes up
+  within the hour carries the same one. Nodes know it when they hear it
+  again, so it counts once, and each node keeps the direct way to us. The
+  sweep waits `UP_EDGE_GATHER_SECS` for interfaces that come up together.
+- **What the nodes take.** An RNS 1.6 node takes six announces of an
+  address that come less than an hour apart, refuses the next, and takes
+  none until an hour after the last. `src/own_announces.rs` keeps that count
+  for each connection, and an announce the node would refuse waits until it
+  wouldn't, the application's own included. The counts are kept in storage:
+  an app closed and started again within ten minutes announces nothing.
   Default guidance: 65 minutes for IN/SINGLE peer destinations. RNS counts
   an announce within an hour of the last one against the address. After
   five of those it passes on one an hour at most, and 1.6 makes no path
@@ -154,8 +165,9 @@ the refresh sweep inside `Transport::jobs()`)
   per interface to one per period, counted from the last announce of
   that destination there, whoever sent it: `refresh_interval`, or
   `AUTO_ANNOUNCE_HOLDOFF_SECS` (6 h) when published without one (in
-  which case only up-edges announce it). The application's own
-  announces always go out and start a period. Nothing announces on
+  which case only up-edges announce it), and never less than
+  `own_announces::TARGET_SECS`. The application's own announces start a
+  period and are not held to one. Nothing announces on
   down-edges, link close or decrypt failure.
 - **Re-entrancy safety.** The refresh sweep snapshots state, drops
   the `TRANSPORT` lock, builds announce packets outside the lock, then
@@ -178,7 +190,7 @@ the refresh sweep inside `Transport::jobs()`)
 // At identity creation / app startup:
 Transport::publish_destination(
     self_dest_hash,
-    Some(Duration::from_secs(30 * 60)), // refresh interval
+    Some(Duration::from_secs(65 * 60)), // refresh interval
     Some(app_data_bytes),               // optional
 );
 
@@ -219,6 +231,12 @@ Transport::unpublish_destination(&self_dest_hash);
   watchdog discipline appropriate to its medium (TCP keepalive,
   RNode handshake ping, BLE GATT, etc.). The protocol layer above
   trusts `online`; if the medium is dead, the interface must say so.
+  A TCP or Backbone client writes an empty HDLC frame every 60 seconds
+  while it is online. It keeps a NAT mapping open and finds a dead peer.
+- **One tunnel packet for each connection.** RNS 1.6 counts any other as a
+  protocol violation, so `Transport::synthesize_tunnel` sends none on a
+  connection that has carried one. A new connection must call
+  `Transport::set_interface_online(name, true)` before it.
 
 ### What the runtime gives back in return
 
