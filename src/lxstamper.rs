@@ -129,9 +129,12 @@ pub fn stamp_valid(stamp: &[u8], required_value: u32, workblock: &[u8]) -> bool 
     stamp_value(workblock, stamp) >= required_value
 }
 
+/// Whether `peering_key` is worth `target_cost`, in either of LXMF's forms.
+/// LXMF 1.3 makes its keys over the peering id itself, 1.1 over
+/// WORKBLOCK_EXPAND_ROUNDS_PEERING rounds of it, and 1.3 takes both too.
 pub fn validate_peering_key(peering_id: &[u8], peering_key: &[u8], target_cost: u32) -> bool {
-    let workblock = stamp_workblock(peering_id, WORKBLOCK_EXPAND_ROUNDS_PEERING);
-    stamp_valid(peering_key, target_cost, &workblock)
+    stamp_valid(peering_key, target_cost, peering_id)
+        || stamp_valid(peering_key, target_cost, &stamp_workblock(peering_id, WORKBLOCK_EXPAND_ROUNDS_PEERING))
 }
 
 /// Mine a stamp for `material` meeting `stamp_cost`. Takes 2^stamp_cost tries
@@ -308,6 +311,23 @@ mod tests {
         cancel_work(b"cancelled");
         assert_eq!(search.join().unwrap(), (None, 0));
         assert!(!running());
+    }
+
+    #[test]
+    fn a_peering_key_is_taken_in_both_of_lxmfs_forms() {
+        // LXMF 1.3.2: LXStamper.generate_stamp(FIXTURE, 10, expand_rounds=WORKBLOCK_EXPAND_ROUNDS_PEERING),
+        // worth 18.47 there and 5.64 over 1.1's 25 rounds.
+        let newer = [
+            0xfe, 0x84, 0xc3, 0x98, 0x0f, 0x45, 0x2c, 0x77, 0xa0, 0x41, 0x3f, 0x23,
+            0xf4, 0x64, 0x0b, 0x30, 0x83, 0xde, 0x1b, 0xe7, 0x77, 0x29, 0x83, 0x25,
+            0xb1, 0xc0, 0xa0, 0xe5, 0x17, 0x7a, 0xb2, 0xe3,
+        ];
+        assert!(validate_peering_key(FIXTURE, &newer, 18));
+        assert!(!validate_peering_key(FIXTURE, &newer, 19));
+
+        let older = generate_stamp(FIXTURE, 10, WORKBLOCK_EXPAND_ROUNDS_PEERING).0.expect("generated");
+        assert!(validate_peering_key(FIXTURE, &older, 10));
+        assert!(!validate_peering_key(b"another peering", &older, 10));
     }
 
     #[test]
