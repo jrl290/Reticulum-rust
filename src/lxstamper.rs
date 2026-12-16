@@ -30,19 +30,17 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use std::thread;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use hkdf::Hkdf;
 use once_cell::sync::Lazy;
-use rand::rngs::OsRng;
-use rand::RngCore;
 use rmp::encode::write_uint;
 use sha2::Sha256;
 
 use crate::identity::{full_hash, HASHLENGTH};
-use crate::{host_os, log, LOG_DEBUG, LOG_ERROR, LOG_WARNING};
+use crate::network_stamps::{half_the_cores, search};
+use crate::{log, LOG_DEBUG, LOG_ERROR};
 
 // ── LXMF proof-of-work stamps ────────────────────────────────────────────────
 //
@@ -136,29 +134,35 @@ pub fn validate_peering_key(peering_id: &[u8], peering_key: &[u8], target_cost: 
     stamp_valid(peering_key, target_cost, &workblock)
 }
 
-/// Mine a stamp for `material` meeting `stamp_cost`.
+/// Mine a stamp for `material` meeting `stamp_cost`. Takes 2^stamp_cost tries
+/// on average, on half the cores.
 ///
-/// Returns `(None, 0)` when the search is cancelled via [`cancel_work`] or the
-/// worker pool times out — never a stamp that fails its own validator, which an
-/// earlier version of this function returned silently after giving up.
+/// Returns `(None, 0)` when the search is cancelled via [`cancel_work`]: never
+/// a stamp that fails its own validator. It has no time limit, as the
+/// reference has none: with one of 30 s, a search slowed by other work failed
+/// the message it was for (2026-11-18).
+///
+/// The reference hashes the whole workblock again for every try, 256 KB for an
+/// upload to a propagation node. The stamp comes after it, so here it is
+/// hashed once and a try costs one 64-byte block: at 23, what a node on LXMF
+/// 1.3.2's defaults asks, 0.2 s on a Pixel 5 and not half an hour.
 pub fn generate_stamp(material: &[u8], stamp_cost: u32, expand_rounds: u32) -> (Option<Vec<u8>>, u32) {
     log(format!("Generating stamp with cost {stamp_cost}"), LOG_DEBUG, false, false);
+    let start = Instant::now();
     let workblock = stamp_workblock(material, expand_rounds);
 
-    let start = Instant::now();
-    let (stamp, rounds) = match host_os().as_str() {
-        "windows" | "darwin" | "android" => job_simple(stamp_cost, &workblock, material),
-        _ => job_parallel(stamp_cost, &workblock, material),
-    };
+    let stop = Arc::new(AtomicBool::new(false));
+    if let Ok(mut jobs) = ACTIVE_JOBS.lock() {
+        jobs.insert(material.to_vec(), Arc::clone(&stop));
+    }
+    // `search` counts in 1/256 of a bit, up to 100 bits.
+    let stamp = search::<STAMP_SIZE>(&workblock, (stamp_cost.min(100) * 256) as u16, half_the_cores(), &stop);
+    if let Ok(mut jobs) = ACTIVE_JOBS.lock() { jobs.remove(material); }
 
-    let duration = start.elapsed().as_secs_f64();
-    let speed = if duration > 0.0 { rounds as f64 / duration } else { 0.0 };
-    let value = stamp.as_ref().map(|s| stamp_value(&workblock, s)).unwrap_or(0);
+    let value = stamp.map_or(0, |stamp| stamp_value(&workblock, &stamp));
+    log(format!("Stamp with value {value} generated in {:.2}s", start.elapsed().as_secs_f64()), LOG_DEBUG, false, false);
 
-    log(format!("Stamp with value {value} generated in {duration:.2}s, {rounds} rounds, {} rounds per second",
-                speed as u64), LOG_DEBUG, false, false);
-
-    (stamp, value)
+    (stamp.map(|stamp| stamp.to_vec()), value)
 }
 
 /// Ask an in-flight [`generate_stamp`] for `material` to stop.
@@ -168,99 +172,6 @@ pub fn cancel_work(material: &[u8]) {
             stop_flag.store(true, Ordering::SeqCst);
         }
     }
-}
-
-fn job_simple(stamp_cost: u32, workblock: &[u8], material: &[u8]) -> (Option<Vec<u8>>, u64) {
-    log(format!("Running stamp generation on {}, work limited to single CPU core", host_os()),
-        LOG_WARNING, false, false);
-
-    let rounds_start = Instant::now();
-    let mut rounds = 0u64;
-    let mut stamp = vec![0u8; STAMP_SIZE];
-
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    if let Ok(mut jobs) = ACTIVE_JOBS.lock() {
-        jobs.insert(material.to_vec(), Arc::clone(&stop_flag));
-    }
-
-    loop {
-        OsRng.fill_bytes(&mut stamp);
-        rounds += 1;
-
-        if stamp_valid(&stamp, stamp_cost, workblock) {
-            break;
-        }
-
-        if stop_flag.load(Ordering::SeqCst) {
-            if let Ok(mut jobs) = ACTIVE_JOBS.lock() { jobs.remove(material); }
-            return (None, rounds);
-        }
-
-        if rounds % 2500 == 0 {
-            let elapsed = rounds_start.elapsed().as_secs_f64();
-            let speed = if elapsed > 0.0 { rounds as f64 / elapsed } else { 0.0 };
-            log(format!("Stamp generation running. {rounds} rounds completed so far, {} rounds per second",
-                        speed as u64), LOG_DEBUG, false, false);
-        }
-    }
-
-    if let Ok(mut jobs) = ACTIVE_JOBS.lock() { jobs.remove(material); }
-    (Some(stamp), rounds)
-}
-
-fn job_parallel(stamp_cost: u32, workblock: &[u8], material: &[u8]) -> (Option<Vec<u8>>, u64) {
-    let cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    let jobs_count = if cores <= 12 { cores } else { cores / 2 };
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel();
-    let rounds_total = Arc::new(Mutex::new(0u64));
-
-    if let Ok(mut jobs) = ACTIVE_JOBS.lock() {
-        jobs.insert(material.to_vec(), Arc::clone(&stop_flag));
-    }
-
-    log(format!("Starting {jobs_count} stamp generation workers"), LOG_DEBUG, false, false);
-
-    for _ in 0..jobs_count {
-        let stop = Arc::clone(&stop_flag);
-        let sender = tx.clone();
-        let wb = workblock.to_vec();
-        let rounds_acc = Arc::clone(&rounds_total);
-        thread::spawn(move || {
-            let mut local_rounds = 0u64;
-            let mut stamp = vec![0u8; STAMP_SIZE];
-            while !stop.load(Ordering::SeqCst) {
-                OsRng.fill_bytes(&mut stamp);
-                local_rounds += 1;
-                if stamp_valid(&stamp, stamp_cost, &wb) {
-                    stop.store(true, Ordering::SeqCst);
-                    let _ = sender.send(stamp.clone());
-                    break;
-                }
-            }
-            if let Ok(mut total) = rounds_acc.lock() {
-                *total += local_rounds;
-            }
-        });
-    }
-    drop(tx);
-
-    // Wait for a worker's stamp for as long as the search takes, as the
-    // reference does (LXMF LXStamper.job_linux, `result_queue.get()`). The
-    // search ends one of two ways: a worker finds a stamp and sends it, or the
-    // work is cancelled (cancel_work), every worker leaves its loop without
-    // sending, the last sender drops, and recv() returns an error, read as no
-    // stamp. Until 2026-11-18 this gave up after 30 s, which the reference
-    // never does: on iOS, where this path runs, a propagation stamp slowed by
-    // other work came back as none, so a message to a distro went without its
-    // copy for the distro's offline devices, and the same limit could fail the
-    // router's own stamp and so the message.
-    let stamp = rx.recv().ok();
-    stop_flag.store(true, Ordering::SeqCst);
-    if let Ok(mut jobs) = ACTIVE_JOBS.lock() { jobs.remove(material); }
-
-    let total_rounds = rounds_total.lock().map(|g| *g).unwrap_or(0);
-    (stamp, total_rounds)
 }
 
 // ── Transition aid ───────────────────────────────────────────────────────────
@@ -376,16 +287,27 @@ mod tests {
         assert!(LXStamper::stamp_valid(&stamp, 8, &workblock));
     }
 
-    /// The parallel search (iOS, Linux, FreeBSD) returns the stamp a worker
-    /// found, and leaves no active job behind. It has no time limit of its own,
-    /// as the reference's has none.
+    /// 262,000 tries on average over a propagation node's 256 KB workblock.
+    /// Hashing it again for each would take this test minutes.
     #[test]
-    fn the_parallel_search_returns_a_valid_stamp() {
-        let workblock = LXStamper::stamp_workblock(b"parallel-found", 16);
-        let (stamp, _rounds) = job_parallel(8, &workblock, b"parallel-found");
-        let stamp = stamp.expect("a cost-8 search finds a stamp");
-        assert!(LXStamper::stamp_valid(&stamp, 8, &workblock));
-        assert!(!ACTIVE_JOBS.lock().unwrap().contains_key(b"parallel-found".as_slice()));
+    fn a_try_does_not_hash_the_workblock_again() {
+        let material = b"an upload's transient id";
+        let (stamp, value) = generate_stamp(material, 18, WORKBLOCK_EXPAND_ROUNDS_PN);
+        assert!(value >= 18);
+        assert!(stamp_valid(&stamp.unwrap(), 18, &stamp_workblock(material, WORKBLOCK_EXPAND_ROUNDS_PN)));
+        assert!(!ACTIVE_JOBS.lock().unwrap().contains_key(material.as_slice()));
+    }
+
+    #[test]
+    fn a_cancelled_search_ends_without_a_stamp() {
+        let running = || ACTIVE_JOBS.lock().unwrap().contains_key(b"cancelled".as_slice());
+        let search = std::thread::spawn(|| generate_stamp(b"cancelled", 90, 16));
+        while !running() {
+            std::thread::yield_now();
+        }
+        cancel_work(b"cancelled");
+        assert_eq!(search.join().unwrap(), (None, 0));
+        assert!(!running());
     }
 
     #[test]

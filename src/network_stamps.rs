@@ -142,17 +142,17 @@ pub(crate) fn is_worth(material: &[u8], stamp: &[u8], cost: u16) -> bool {
     Sha256::new().chain_update(material).chain_update(stamp).finalize()[..] <= target(cost)[..]
 }
 
-/// Runs `look` on `threads` threads until one returns something. `look` stops
-/// when it reads true from the flag it is given.
-fn first_found<T: Send>(threads: usize, look: impl Fn(&AtomicBool) -> Option<T> + Sync) -> Option<T> {
-    let (stop, found) = (AtomicBool::new(false), Mutex::new(None));
+/// Runs `look` on `threads` threads until one returns something, and then sets
+/// `stop` for the others. `look` is given `stop`, and ends when it reads true.
+fn first_found<T: Send>(threads: usize, stop: &AtomicBool, look: impl Fn(&AtomicBool) -> Option<T> + Sync) -> Option<T> {
     if threads <= 1 {
-        return look(&stop);
+        return look(stop);
     }
+    let found = Mutex::new(None);
     thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
-                if let Some(result) = look(&stop) {
+                if let Some(result) = look(stop) {
                     stop.store(true, Ordering::Relaxed);
                     *found.lock().unwrap() = Some(result);
                 }
@@ -166,12 +166,20 @@ fn cores() -> usize {
     thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
 }
 
+/// The threads of a search that may take seconds: half the cores, since an
+/// app's screen needs the others.
+pub(crate) fn half_the_cores() -> usize {
+    (cores() / 2).max(1)
+}
+
 /// A stamp that makes `material` worth `cost`. Takes 2^cost tries on average.
-fn find_stamp(material: &[u8], cost: u16, threads: usize) -> [u8; STAMP_LEN] {
+/// `material` is hashed once, so a try costs the same for any length of it.
+/// None when the caller sets `stop` before one is found.
+pub(crate) fn search<const LEN: usize>(material: &[u8], cost: u16, threads: usize, stop: &AtomicBool) -> Option<[u8; LEN]> {
     let start = Sha256::new().chain_update(material);
     let target = target(cost);
-    let found = first_found(threads, |stop| {
-        let mut stamp = [0u8; STAMP_LEN];
+    first_found(threads, stop, |stop| {
+        let mut stamp = [0u8; LEN];
         OsRng.fill_bytes(&mut stamp);
         let mut count = u64::from_le_bytes(stamp[..8].try_into().unwrap());
         while !stop.load(Ordering::Relaxed) {
@@ -184,8 +192,11 @@ fn find_stamp(material: &[u8], cost: u16, threads: usize) -> [u8; STAMP_LEN] {
             }
         }
         None
-    });
-    found.expect("the search ends only when a stamp is found")
+    })
+}
+
+fn find_stamp(material: &[u8], cost: u16, threads: usize) -> [u8; STAMP_LEN] {
+    search(material, cost, threads, &AtomicBool::new(false)).expect("nothing stops this search")
 }
 
 // ── Announces ───────────────────────────────────────────────────────────────
@@ -314,8 +325,7 @@ fn make_wanted_stamps() {
     let mut next = ANNOUNCES.lock().unwrap().first_wanted();
     while let Some((destination_hash, material, value)) = next {
         let started = Instant::now();
-        // Half the cores: an app's screen needs the others.
-        let stamp = find_stamp(&material, value, (cores() / 2).max(1));
+        let stamp = find_stamp(&material, value, half_the_cores());
         if let Err(e) = write_stamp_file(&stamp_file(&destination_hash), &stamp, value) {
             log(
                 format!("The announce stamp of {} is not kept, and is made again at the next start: {e}", hexrep(&destination_hash, false)),
@@ -454,7 +464,7 @@ fn link_keys_worth(destination_hash: &[u8], cost: u16, timeout: Duration) -> Res
     let start = Sha256::new().chain_update(destination_hash).chain_update(ed25519_public);
     let target = target(cost);
     let started = Instant::now();
-    let found = first_found(if cost == 0 { 1 } else { cores() }, |stop| {
+    let found = first_found(if cost == 0 { 1 } else { cores() }, &AtomicBool::new(false), |stop| {
         while !stop.load(Ordering::Relaxed) {
             let mut private = [0u8; 32];
             OsRng.fill_bytes(&mut private);
