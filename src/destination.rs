@@ -1,4 +1,5 @@
 use crate::identity::{Identity, full_hash, truncated_hash, Token};
+use crate::own_announces::own_announces;
 use crate::packet::{Packet, LINKREQUEST, DATA, PATH_RESPONSE as PATHRESPONSE, NONE, FLAG_SET, FLAG_UNSET};
 use std::collections::HashMap;
 use std::thread;
@@ -803,9 +804,16 @@ impl Destination {
 				// Generate new announce data
 				self.generate_announce_data(app_data, now, tag.clone())?
 			}
-		} else {
-			// Always generate new announce data for non-path-response announces
+		} else if path_response {
 			self.generate_announce_data(app_data, now, tag.clone())?
+		} else if let Some(last) = attached_interface.as_deref().and_then(|name| self.announce_to_repeat(app_data, name)) {
+			// The other connections have this one: the same on all of them,
+			// as RNS sends it, counts once at a node that hears it from several.
+			last
+		} else {
+			let data = self.generate_announce_data(app_data, now, tag.clone())?;
+			own_announces().made(&self.hash, &data, self.announces_ratchet(), crate::transport::now());
+			data
 		};
 		
 		// Determine context and context_flag
@@ -818,8 +826,7 @@ impl Destination {
 		// We must check the ratchets field directly rather than inferring
 		// from announce_data length, because app_data can also increase
 		// the length and would be misidentified as a ratchet.
-		let has_ratchet = self.ratchets.as_ref().map_or(false, |r| !r.is_empty());
-		let context_flag = if has_ratchet { FLAG_SET } else { FLAG_UNSET };
+		let context_flag = if self.announces_ratchet() { FLAG_SET } else { FLAG_UNSET };
 		
 		// Create announce packet
 		let mut packet = Packet::new(
@@ -844,6 +851,37 @@ impl Destination {
 		}
 	}
 	
+	/// The last announce of this destination, if `interface` is to carry that
+	/// rather than a new one with `app_data` (crate::own_announces).
+	pub(crate) fn announce_to_repeat(&self, app_data: Option<&[u8]>, interface: &str) -> Option<Vec<u8>> {
+		let says = self.announce_says(app_data).ok()?;
+		own_announces().to_repeat(&self.hash, &says, self.announces_ratchet(), interface, crate::transport::now())
+	}
+
+	/// When `interface` carried the last announce, if its node has that one
+	/// still and a new one with `app_data` would say the same.
+	pub(crate) fn announce_carried_at(&self, app_data: Option<&[u8]>, interface: &str) -> Option<f64> {
+		let says = self.announce_says(app_data).ok()?;
+		own_announces().carried_at(&self.hash, &says, self.announces_ratchet(), interface, crate::transport::now())
+	}
+
+	fn announces_ratchet(&self) -> bool {
+		self.ratchets.as_ref().is_some_and(|ratchets| !ratchets.is_empty())
+	}
+
+	/// What an announce says: `app_data`, or else the default one, and after it
+	/// the network stamp, if this destination has one.
+	fn announce_says(&self, app_data: Option<&[u8]>) -> Result<Vec<u8>, String> {
+		let mut says = app_data.or(self.default_app_data.as_deref()).unwrap_or_default().to_vec();
+		if self.stamps_announces {
+			let identity = self.identity.as_ref().ok_or("Cannot announce destination without identity")?;
+			if let Some(extension) = crate::network_stamps::announce_extension(&self.hash, &identity.get_public_key()?, &self.name_hash) {
+				says.extend_from_slice(&extension);
+			}
+		}
+		Ok(says)
+	}
+
 	/// Generate announce data (helper for announce method)
 	fn generate_announce_data(
 		&mut self,
@@ -851,15 +889,8 @@ impl Destination {
 		now: u64,
 		tag: Option<Vec<u8>>,
 	) -> Result<Vec<u8>, String> {
-		// Determine app data to include
-		let mut announce_app_data = if let Some(data) = app_data {
-			data.to_vec()
-		} else if let Some(default_data) = &self.default_app_data {
-			default_data.clone()
-		} else {
-			Vec::new()
-		};
-		
+		let announce_app_data = self.announce_says(app_data)?;
+
 		// Build announce data
 		// Format: public_key + name_hash + random_hash + ratchet + signature + app_data
 		let mut ratchet_bytes = Vec::new();
@@ -879,13 +910,6 @@ impl Destination {
 		let identity = self.identity.as_ref()
 			.ok_or("Cannot announce destination without identity")?;
 		let public_key = identity.get_public_key()?;
-		
-		// The network stamp goes after the app data, inside what is signed
-		if self.stamps_announces {
-			if let Some(extension) = crate::network_stamps::announce_extension(&self.hash, &public_key, &self.name_hash) {
-				announce_app_data.extend_from_slice(&extension);
-			}
-		}
 		
 		// Generate random hash: 5 random bytes + 5 bytes timestamp
 		let random_bytes = crate::identity::get_random_hash();

@@ -1499,26 +1499,28 @@ impl TcpClientInterface {
     /// Application-layer heartbeat interval for non-KISS TCP backbones.
     ///
     /// Every `HEARTBEAT_INTERVAL` seconds while the interface is online,
-    /// non-detached, and not in KISS framing mode, a `synthesize_tunnel`
-    /// packet is emitted on the socket. This serves three purposes:
+    /// non-detached, and not in KISS framing mode, an empty frame is written
+    /// to the socket: two HDLC flags and no packet, which every reader skips.
+    /// (Not a single flag: a reader that takes flags in pairs, as our local
+    /// interface does, would read all that follows the wrong way round.) This
+    /// serves two purposes:
     ///
     ///   1. **NAT / stateful-firewall keepalive.** Outbound traffic on the
     ///      schedule keeps the upstream NAT mapping warm, so the peer
     ///      can route packets back to us without us first having to
     ///      re-initiate.
-    ///   2. **Upstream tunnel-binding refresh.** `synthesize_tunnel`
-    ///      tells the upstream rnsd "this TCP socket carries our
-    ///      transport identity", refreshing any reverse-route state
-    ///      that may have been GC'd while we were idle.
-    ///   3. **Kernel TCP-keepalive trigger.** Any successful write
+    ///   2. **Kernel TCP-keepalive trigger.** Any successful write
     ///      against a half-open peer will, within `TCP_USER_TIMEOUT`
     ///      (configured ~30 s in `apply_keepalive`), get an RST/EPIPE
     ///      from the kernel — surfacing dead peers we'd otherwise
     ///      only notice on the next application send.
     ///
+    /// Until 2026-12-16 it was a tunnel packet. A node renews the tunnel with
+    /// each announce that arrives over it, so one packet for each connection
+    /// is enough, and RNS 1.6 counts any other as a protocol violation.
+    ///
     /// 60 s is short enough to detect Doze/suspend gaps quickly after
-    /// resume and long enough that the bandwidth cost (one signed
-    /// packet per minute) is negligible.
+    /// resume.
     /// NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1 and
     /// SUBSYSTEMS.md §3 (Interfaces — liveness contract).
     pub const HEARTBEAT_INTERVAL: u64 = 60;
@@ -1545,39 +1547,16 @@ impl TcpClientInterface {
             loop {
                 thread::sleep(Duration::from_secs(Self::HEARTBEAT_INTERVAL));
 
-                let (detached, online, kiss_framing, iname, irepr) = {
-                    let iface = match interface.lock() {
-                        Ok(g) => g,
-                        Err(_) => break,
-                    };
-                    (
-                        iface.detached,
-                        iface.base.online,
-                        iface.kiss_framing,
-                        iface.base.name.clone().unwrap_or_default(),
-                        iface.to_string(),
-                    )
-                };
-
-                if detached {
+                let Ok(mut iface) = interface.lock() else { break };
+                // KISS framing: the configuration changed under us.
+                if iface.detached || iface.kiss_framing {
                     break;
                 }
-                if kiss_framing {
-                    // Configuration changed under us — bail out.
-                    break;
+                // Between connections there is nothing to keep alive.
+                if iface.base.online {
+                    // A failed write takes the interface offline by itself.
+                    let _ = iface.process_outgoing(Vec::new());
                 }
-                if !online {
-                    // Interface is between connections; the
-                    // post-reconnect synthesize_tunnel in the read
-                    // loop covers the up-edge case. Skip this tick.
-                    continue;
-                }
-
-                crate::log(
-                    &format!("[HEARTBEAT] iface={} synthesize_tunnel", iname),
-                    crate::LOG_DEBUG, false, false,
-                );
-                Transport::synthesize_tunnel(&iname, &irepr);
             }
 
             if let Ok(mut iface) = interface.lock() {

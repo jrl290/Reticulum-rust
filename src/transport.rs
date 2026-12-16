@@ -2,6 +2,7 @@ use crate::destination::{Destination, DestinationType};
 use crate::discovery::{InterfaceAnnounceHandler, InterfaceAnnouncer, InterfaceDiscovery};
 use crate::interfaces::interface::Interface;
 use crate::identity::Identity;
+use crate::own_announces::own_announces;
 use crate::packet::{Packet, ANNOUNCE, DATA, LINKREQUEST, PROOF, CACHE_REQUEST};
 use crate::{log, LOG_DEBUG, LOG_ERROR, LOG_EXTREME, LOG_NOTICE, LOG_WARNING};
 use once_cell::sync::Lazy;
@@ -113,6 +114,15 @@ pub const OWN_ANNOUNCE_SPACING_SECS: f64 = 10.0;
 /// gone, and gives them back when it returns: ten minutes in RNS 1.6
 /// (RNS/Transport.py TUNNEL_RECONNECT_WINDOW), eight hours in 1.5.
 pub const LOST_CONNECTION_MEMORY_SECS: f64 = 10.0 * 60.0;
+/// Connections that come up together, at a start or a return from the
+/// background, do so within moments of each other. The refresh sweep waits this
+/// long for one more, and no longer than UP_EDGE_GATHER_AT_MOST_SECS in all, so
+/// that one announce goes out on all of them at once: a node that first hears
+/// it from another node keeps that longer way to us.
+pub const UP_EDGE_GATHER_SECS: f64 = 1.0;
+const UP_EDGE_GATHER_AT_MOST_SECS: f64 = 3.0;
+/// A jobs loop that did not run for this long was suspended with its process.
+const ASLEEP_SECS: f64 = 60.0;
 pub const DESTINATION_TIMEOUT: f64 = 60.0 * 60.0 * 24.0 * 7.0;
 pub const MAX_RECEIPTS: usize = 1024;
 pub const MAX_RATE_TIMESTAMPS: usize = 16;
@@ -254,6 +264,11 @@ pub struct InterfaceStub {
     pub ifac_key: Option<Vec<u8>>,
     pub ifac_signature: Option<Vec<u8>>,
     pub wants_tunnel: bool,
+    /// The tunnel packet has gone out on this connection. RNS sends one for
+    /// each connection, and RNS 1.6 calls another a protocol violation.
+    pub tunnel_sent: bool,
+    /// When this interface last came online.
+    pub online_at: f64,
     pub tunnel_id: Option<Vec<u8>>,
     pub parent_is_local_shared: bool,
     pub is_connected_to_shared_instance: bool,
@@ -303,8 +318,17 @@ impl InterfaceStub {
     /// Space our own announces on this interface. The first in a window goes
     /// out at once; the rest wait, in order, one per OWN_ANNOUNCE_SPACING_SECS.
     /// A newer announce for a destination already waiting replaces it.
+    ///
+    /// One that the node at the other end would refuse waits until it wouldn't
+    /// (crate::own_announces), and holds up no other.
     pub fn admit_own_announce(&mut self, destination: &[u8], raw: &[u8], now: f64) -> OwnAnnounce {
-        if self.own_announce_queue.is_empty() && now >= self.own_announce_allowed_at {
+        let others_wait = self.own_announce_queue.iter()
+            .any(|(d, raw)| d.as_slice() != destination && self.own_announce_is_open(d, raw, now));
+        let its_turn = now >= self.own_announce_allowed_at && !others_wait;
+        if self.own_announce_is_open(destination, raw, now)
+            && (its_turn || own_announces().is_on_its_way(destination, raw, now))
+        {
+            self.own_announce_queue.retain(|(d, _)| d.as_slice() != destination);
             self.own_announce_allowed_at = now + OWN_ANNOUNCE_SPACING_SECS;
             return OwnAnnounce::Sent;
         }
@@ -321,9 +345,17 @@ impl InterfaceStub {
         if now < self.own_announce_allowed_at {
             return None;
         }
-        let next = self.own_announce_queue.pop_front()?;
+        let its_turn = now >= self.own_announce_allowed_at;
+        let next = self.own_announce_queue.iter().position(|(d, raw)| {
+            (its_turn || own_announces().is_on_its_way(d, raw, now)) && self.own_announce_is_open(d, raw, now)
+        })?;
         self.own_announce_allowed_at = now + OWN_ANNOUNCE_SPACING_SECS;
-        Some(next)
+        self.own_announce_queue.remove(next)
+    }
+
+    /// Whether the node at the other end takes the announce `raw` now.
+    fn own_announce_is_open(&self, destination: &[u8], raw: &[u8], now: f64) -> bool {
+        now >= own_announces().open_at(destination, &self.name, raw)
     }
 }
 
@@ -603,6 +635,17 @@ pub struct TransportState {
     /// them: published destinations get one announce on each, subject to
     /// the per-interface period, even without a refresh interval.
     pub up_edge_pending_interfaces: HashSet<String>,
+    /// When the first and the last of the interfaces came online that the
+    /// sweep waits for (UP_EDGE_GATHER_SECS).
+    pub up_edges: Option<(f64, f64)>,
+    /// How long the sweep waits for one more; tests set 0.
+    pub up_edge_gather_secs: f64,
+    /// When `jobs()` last ran, and the last time it did not for so long that
+    /// the process must have been suspended: from when until when.
+    pub jobs_last_run: f64,
+    pub asleep: Option<(f64, f64)>,
+    /// When crate::own_announces was last told that the connections are up.
+    pub own_announces_last_kept: f64,
     /// True when `path_table` has been mutated since the last on-disk
     /// persist. Drives the opportunistic save in `jobs()` so that warm
     /// starts find every learned path on disk — not just whatever
@@ -1011,6 +1054,8 @@ pub(crate) static TRANSPORT: Lazy<FastMutex<TransportState>> = Lazy::new(|| Fast
     published_check_interval: 30.0,
     published_last_announced_at: 0.0,
     path_table_save_interval: 300.0,
+    // One test waits for connections that come up together; the others don't.
+    up_edge_gather_secs: if cfg!(test) { 0.0 } else { UP_EDGE_GATHER_SECS },
     ..TransportState::default()
 }));
 
@@ -1445,6 +1490,12 @@ impl Transport {
             }
         }
 
+        // A program on a shared instance uses its folder, but the instance's
+        // daemon is the one that announces.
+        if !state.is_connected_to_shared_instance {
+            own_announces().keep_in(crate::reticulum::storage_path().join("own_announces"));
+        }
+
         // Load previously cached destination/path table from disk
         if !state.is_connected_to_shared_instance {
             let dest_table_path = crate::reticulum::storage_path().join("destination_table");
@@ -1681,14 +1732,15 @@ impl Transport {
     fn release_own_announces_locked(state: &mut TransportState, now_ts: f64) -> Vec<(String, Vec<u8>)> {
         let mut released: Vec<(String, Vec<u8>)> = Vec::new();
         let mut sent: Vec<(Vec<u8>, String)> = Vec::new();
-        for iface in state.interfaces.iter_mut() {
-            if !iface.online {
-                continue;
-            }
-            if let Some((dest, raw)) = iface.next_own_announce(now_ts) {
+        // Twice: what goes out on one interface is then on its way, and goes
+        // out on those that come before it here too.
+        for _ in 0..2 {
+            for iface in state.interfaces.iter_mut().filter(|iface| iface.online) {
+                let Some((dest, raw)) = iface.next_own_announce(now_ts) else { continue };
                 crate::log(&format!("[ANNOUNCE-PACE] released own announce dest={} iface={} left={}",
                     crate::hexrep(&dest, false), iface.name, iface.own_announce_queue.len()),
                     crate::LOG_DEBUG, false, false);
+                own_announces().sent(&dest, &iface.name, &raw, now_ts);
                 sent.push((dest, iface.name.clone()));
                 released.push((iface.name.clone(), raw));
             }
@@ -1865,6 +1917,14 @@ impl Transport {
             return;
         }
 
+        // RNS sends one for each connection. RNS 1.6 takes the first and calls
+        // any other a protocol violation.
+        if let Some(iface) = TRANSPORT.lock().unwrap().interfaces.iter_mut().find(|i| i.name == interface_name) {
+            if std::mem::replace(&mut iface.tunnel_sent, true) {
+                return;
+            }
+        }
+
         // Send through Transport::outbound
         let sent = Transport::outbound(&mut packet);
 
@@ -1881,6 +1941,9 @@ impl Transport {
             for iface in state.interfaces.iter_mut() {
                 if iface.name == interface_name {
                     iface.wants_tunnel = false;
+                    if !sent {
+                        iface.tunnel_sent = false;
+                    }
                     break;
                 }
             }
@@ -1931,7 +1994,7 @@ impl Transport {
         if state.interfaces.iter().any(|i| i.name == config.name) {
             return;
         }
-        let iface = Self::interface_stub_from_config(config);
+        let mut iface = Self::interface_stub_from_config(config);
 
         // An interface registered already online (spawned TCP/Backbone
         // clients, and initial connects that completed before the stub
@@ -1939,10 +2002,36 @@ impl Transport {
         // itself as its up-edge: the sweep announces each published
         // destination on it once, held per interface to its period.
         if iface.online {
-            state.up_edge_pending_interfaces.insert(iface.name.clone());
-            state.published_last_checked = 0.0;
+            Self::is_back(&mut iface);
+            Self::await_announces_locked(&mut state, &iface.name);
         }
         state.interfaces.push(iface);
+    }
+
+    /// The interface `iface` is online from now on.
+    fn is_back(iface: &mut InterfaceStub) {
+        iface.online_at = now();
+        own_announces().back(&iface.name, !iface.repr.is_empty(), iface.online_at);
+    }
+
+    /// The interface `name` has come online: the refresh sweep is to look at it
+    /// once those that come up with it are there too (UP_EDGE_GATHER_SECS).
+    fn await_announces_locked(state: &mut TransportState, name: &str) {
+        let now_ts = now();
+        state.up_edge_pending_interfaces.insert(name.to_string());
+        state.published_last_checked = 0.0;
+        let first = state.up_edges.map_or(now_ts, |(first, _)| first);
+        state.up_edges = Some((first, now_ts));
+    }
+
+    /// Whether more interfaces may be about to come online.
+    fn interfaces_coming_up_locked(state: &mut TransportState, now_ts: f64) -> bool {
+        let Some((first, last)) = state.up_edges else { return false };
+        if now_ts - last < state.up_edge_gather_secs && now_ts - first < UP_EDGE_GATHER_AT_MOST_SECS {
+            return true;
+        }
+        state.up_edges = None;
+        false
     }
 
     /// Register a spawned AutoInterface peer, online, as
@@ -1967,8 +2056,11 @@ impl Transport {
             if state.interfaces.iter().any(|i| i.name == name) {
                 return;
             }
-            let iface = Self::interface_stub_from_config(config);
+            let mut iface = Self::interface_stub_from_config(config);
             let online = iface.online;
+            if online {
+                Self::is_back(&mut iface);
+            }
             // Only the refresh sweep reads these records, and only for
             // published destinations.
             let mut latest: HashMap<Vec<u8>, f64> = HashMap::new();
@@ -2037,22 +2129,22 @@ impl Transport {
         iface
     }
 
-    /// Re-send a `synthesize_tunnel` packet on every TCP tunnel interface
-    /// that was registered with a `repr` string. Call this immediately
-    /// before initiating any new outbound link so the upstream rnsd always
-    /// has a fresh reverse-route entry when the LINK_PROOF comes back.
+    /// Send the tunnel packet on every TCP interface that was registered with
+    /// a `repr` string and whose connection has not carried one yet. Call this
+    /// immediately before initiating any new outbound link, so the upstream
+    /// rnsd knows the connection when the LINK_PROOF comes back.
     ///
-    /// This is the deterministic fix for the 36-second send stall:
-    /// two consecutive LRREQ attempts failed because the rnsd tunnel
-    /// binding had aged between 60-second heartbeats. The PROOF arrived
-    /// at the rnsd but could not be forwarded back to us.
+    /// Until 2026-12-16 each call sent another one, against a 36-second send
+    /// stall of May: two link attempts failed on a connection the rnsd had no
+    /// tunnel for. A node keeps a tunnel for as long as its connection is up,
+    /// so one packet is enough, and RNS 1.6 refuses another.
     ///
     /// NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
     pub fn synthesize_tunnel_all_tcp() {
         let entries: Vec<(String, String)> = {
             let state = TRANSPORT.lock().unwrap();
             state.interfaces.iter()
-                .filter(|i| i.online && !i.repr.is_empty())
+                .filter(|i| i.online && !i.tunnel_sent && !i.repr.is_empty())
                 .map(|i| (i.name.clone(), i.repr.clone()))
                 .collect()
         };
@@ -2099,6 +2191,9 @@ impl Transport {
     fn remove_interface_stub_locked(state: &mut TransportState, name: &str) -> bool {
         let was_online = state.interfaces.iter().chain(state.local_client_interfaces.iter())
             .any(|iface| iface.name == name && iface.online);
+        if let Some(iface) = state.interfaces.iter().find(|iface| iface.name == name) {
+            own_announces().lost(name, Self::up_until(iface, state.asleep, now()));
+        }
         state.interfaces.retain(|iface| iface.name != name);
         state.local_client_interfaces.retain(|iface| iface.name != name);
         state.outbound_handlers.remove(name);
@@ -2110,11 +2205,16 @@ impl Transport {
     }
 
     /// Forget every automatic-announce record (used on shutdown so a stack
-    /// restarted in the same process starts with no announce history).
+    /// restarted in the same process starts with no announce history). What the
+    /// nodes have of it is not forgotten (crate::own_announces).
     pub fn reset_announce_history() {
         let mut state = TRANSPORT.lock().unwrap();
         state.announce_sent_at.clear();
         state.up_edge_pending_interfaces.clear();
+        let now_ts = now();
+        for iface in &state.interfaces {
+            own_announces().lost(&iface.name, Self::up_until(iface, state.asleep, now_ts));
+        }
     }
 
     pub fn register_local_server_interface(name: &str) {
@@ -2149,9 +2249,18 @@ impl Transport {
         let mut transitioned_down = false;
         {
             let mut state = TRANSPORT.lock().unwrap();
+            let now_ts = now();
+            Self::note_suspension_locked(&mut state, now_ts);
+            let asleep = state.asleep;
             if let Some(iface) = state.interfaces.iter_mut().find(|i| i.name == name) {
                 if online && !iface.online { transitioned_up = true; }
-                if !online && iface.online { transitioned_down = true; }
+                if !online && iface.online {
+                    transitioned_down = true;
+                    own_announces().lost(name, Self::up_until(iface, asleep, now_ts));
+                }
+                // Another connection than the one the tunnel packet went out
+                // on, also where one took the other's place while online.
+                iface.tunnel_sent = false;
                 iface.online = online;
             }
             if let Some(iface) = state.local_client_interfaces.iter_mut().find(|i| i.name == name) {
@@ -2175,9 +2284,11 @@ impl Transport {
             log(&format!("Interface {} transitioned online", name), LOG_NOTICE, false, false);
             {
                 let mut state = TRANSPORT.lock().unwrap();
-                Self::announce_again_where_forgotten_locked(&mut state, name, now());
-                state.up_edge_pending_interfaces.insert(name.to_string());
-                state.published_last_checked = 0.0;
+                if let Some(iface) = state.interfaces.iter_mut().find(|i| i.name == name) {
+                    Self::is_back(iface);
+                    Self::announce_again_where_forgotten_locked(&mut state, name);
+                }
+                Self::await_announces_locked(&mut state, name);
             }
             Self::notify_interface_up(name);
         }
@@ -2187,23 +2298,42 @@ impl Transport {
         }
     }
 
-    /// The TCP connection `name` is back. Where it was gone for longer than the
-    /// node at its other end remembers (LOST_CONNECTION_MEMORY_SECS), the
-    /// published destinations are due on it again, inside their period too.
+    /// `jobs()` runs now, or a connection is found lost. Where `jobs()` has not
+    /// run for a while, the process was suspended until now.
+    fn note_suspension_locked(state: &mut TransportState, now_ts: f64) {
+        if state.jobs_last_run > 0.0 && now_ts - state.jobs_last_run >= ASLEEP_SECS {
+            state.asleep = Some((state.jobs_last_run, now_ts));
+        }
+        state.jobs_last_run = now_ts;
+    }
+
+    /// Until when the connection `iface`, lost now, was up for certain.
     ///
-    /// The time is counted from the last packet received on it, since an app
-    /// that was suspended learns of the loss only when it runs again. It is
-    /// counted from a later announce too, so a connection that keeps dropping
-    /// carries each destination once in ten minutes at most.
-    fn announce_again_where_forgotten_locked(state: &mut TransportState, name: &str, now_ts: f64) {
-        let Some(heard_at) = state.interfaces.iter()
-            .find(|i| i.name == name && !i.repr.is_empty())
-            .map(|i| i.last_inbound_at)
-        else {
-            return;
-        };
-        for ((_, iface), sent_at) in state.announce_sent_at.iter_mut() {
-            if iface == name && now_ts - sent_at.max(heard_at) >= LOST_CONNECTION_MEMORY_SECS {
+    /// On a TCP connection that is when the last packet came in on it, since an
+    /// app that was suspended learns of the loss only when it runs again. What
+    /// came in while it was suspended is processed only then, and says nothing
+    /// about the connection since: then it is the suspension.
+    fn up_until(iface: &InterfaceStub, asleep: Option<(f64, f64)>, now_ts: f64) -> f64 {
+        if iface.repr.is_empty() {
+            return now_ts;
+        }
+        match asleep {
+            Some((from, until)) if iface.online_at < from && iface.last_inbound_at < until + ASLEEP_SECS => {
+                from.min(iface.last_inbound_at)
+            }
+            _ => iface.last_inbound_at,
+        }
+    }
+
+    /// The connection `name` is back. Where the node at its other end doesn't
+    /// have the last announce of a published destination from it any more, or
+    /// never did, the destination is due on it again, inside its period too:
+    /// a TCP connection that was gone for longer than the node remembers
+    /// (LOST_CONNECTION_MEMORY_SECS), or one that was gone when the last
+    /// announce was made.
+    fn announce_again_where_forgotten_locked(state: &mut TransportState, name: &str) {
+        for ((address, iface), sent_at) in state.announce_sent_at.iter_mut() {
+            if iface == name && !own_announces().has_last(address, name) {
                 *sent_at = 0.0;
             }
         }
@@ -3341,6 +3471,7 @@ impl Transport {
     pub fn jobs() {
         let jobs_lock_started = std::time::Instant::now();
         let mut state = TRANSPORT.lock().unwrap();
+        Self::note_suspension_locked(&mut state, now());
 
         // DIAG: trace jobs() execution
         let at_size = state.announce_table.len();
@@ -3687,9 +3818,10 @@ impl Transport {
         // While a backlog exists `published_last_checked` is deliberately
         // NOT advanced, so the sweep re-runs on the next 250 ms tick and the
         // whole set drains at ~1 announce per 600 ms instead of 30 s apart.
-        let mut published_announce_packet: Option<(Vec<u8>, String, Packet)> = None;
+        let mut published_announces: Vec<(Vec<u8>, String, Packet)> = Vec::new();
         if !state.published_destinations.is_empty()
             && now() > state.published_last_checked + state.published_check_interval
+            && !Self::interfaces_coming_up_locked(&mut state, now())
         {
             let now_ts = now();
             // Every (destination, interface) pair whose period has elapsed on
@@ -3708,7 +3840,7 @@ impl Transport {
             // the first-published destination comes before any of the next.
             let mut due: Vec<(Vec<u8>, Option<Vec<u8>>, String)> = Vec::new();
             for (h, p) in state.published_destinations.iter() {
-                let period = p.refresh_interval.unwrap_or(AUTO_ANNOUNCE_HOLDOFF_SECS);
+                let period = p.refresh_interval.unwrap_or(AUTO_ANNOUNCE_HOLDOFF_SECS).max(crate::own_announces::TARGET_SECS);
                 for iface in &online {
                     let wanted = p.refresh_interval.is_some()
                         || state.up_edge_pending_interfaces.contains(iface);
@@ -3738,6 +3870,10 @@ impl Transport {
                     })
                     .collect();
                 let selected = if candidates.is_empty() { None } else { Some(candidates.remove(0)) };
+                let due_on: Vec<String> = match &selected {
+                    Some((hash, ..)) => due.iter().filter(|(h, ..)| h == hash).map(|(_, _, iface)| iface.clone()).collect(),
+                    None => Vec::new(),
+                };
                 let missing: Vec<Vec<u8>> = if selected.is_some() {
                     // Real work to do — keep draining. Unregistered hashes are
                     // reported on a later sweep, once the backlog is empty, so
@@ -3773,11 +3909,34 @@ impl Transport {
                 // peers that encrypted to that ratchet could no longer be
                 // decrypted (Python announces from the one live object).
                 let mut ratchet_state: Option<(Vec<u8>, Destination)> = None;
-                if let Some((hash, app_data, iface, mut d)) = selected {
-                    match d.announce(app_data.as_deref(), false, Some(iface.clone()), None, false) {
+                // Due here for want of a record, as after a start, where the
+                // node has the last announce still: the period runs from then.
+                let mut carried: Vec<(Vec<u8>, String, f64)> = Vec::new();
+                if let Some((hash, app_data, _, mut d)) = selected {
+                    let mut lacking = due_on;
+                    lacking.retain(|iface| match d.announce_carried_at(app_data.as_deref(), iface) {
+                        Some(at) => {
+                            carried.push((hash.clone(), iface.clone(), at));
+                            false
+                        }
+                        None => true,
+                    });
+                    // The last announce goes where it is due. A new one goes out
+                    // on every interface, due there or not, as RNS's do: the
+                    // others' nodes would hear it from this one's and take the
+                    // longer way.
+                    let repeats = lacking.first().is_some_and(|iface| d.announce_to_repeat(app_data.as_deref(), iface).is_some());
+                    let on = if repeats || lacking.is_empty() { lacking } else { online };
+                    let attached = on.first().filter(|_| repeats).cloned();
+                    let built = if on.is_empty() { Ok(None) } else { d.announce(app_data.as_deref(), false, attached, None, false) };
+                    match built {
                         Ok(Some(packet)) => {
                             ratchet_state = Some((hash.clone(), d));
-                            published_announce_packet = Some((hash, iface, packet));
+                            for iface in on {
+                                let mut packet = packet.clone();
+                                packet.attached_interface = Some(iface.clone());
+                                published_announces.push((hash.clone(), iface, packet));
+                            }
                         }
                         Ok(None) => {}
                         Err(e) => {
@@ -3799,8 +3958,13 @@ impl Transport {
                         Transport::store_announced_ratchets(slot, &announced);
                     }
                 }
-                if let Some((hash, iface, _)) = &published_announce_packet {
+                for (hash, iface, at) in carried {
+                    state.announce_sent_at.insert((hash, iface), at);
+                }
+                for (hash, iface, _) in &published_announces {
                     state.announce_sent_at.insert((hash.clone(), iface.clone()), now_ts);
+                }
+                if let Some((hash, ..)) = published_announces.first() {
                     if let Some(entry) = state.published_destinations.get_mut(hash) {
                         entry.last_announced_at = now_ts;
                     }
@@ -3858,6 +4022,10 @@ impl Transport {
         // NEVER REMOVE EVER — DESIGN_PRINCIPLES.md §1: this closes the
         // cold-start "no path → wait for PATH_REQUEST round-trip" hole
         // that costs multi-second launch delays on TCP gateways.
+        if now() > state.own_announces_last_kept + state.path_table_save_interval {
+            state.own_announces_last_kept = now();
+            own_announces().write_soon();
+        }
         if state.path_table_dirty
             && now() > state.path_table_last_saved + state.path_table_save_interval
         {
@@ -4235,8 +4403,9 @@ impl Transport {
 
         // Send the published-destination refresh announce (also deferred —
         // see the published-destination refresh sweep above for the full
-        // re-entrant deadlock rationale). At most one per tick, by design.
-        if let Some((hash, iface, mut packet)) = published_announce_packet {
+        // re-entrant deadlock rationale). At most one destination per tick, by
+        // design, on every interface it is for.
+        for (hash, iface, mut packet) in published_announces {
             match packet.send() {
                 Ok(_) => log(
                     &format!("Published-destination refresh: announced {} on {}", crate::hexrep(&hash, true), iface),
@@ -4689,6 +4858,12 @@ impl Transport {
                         if let Some(ref dest) = packet.destination_hash {
                             if interface.admit_own_announce(dest, &packet.raw, outbound_time) == OwnAnnounce::Queued {
                                 queued_own_announces.push(interface.name.clone());
+                                let open_at = own_announces().open_at(dest, &interface.name, &packet.raw);
+                                if open_at > outbound_time {
+                                    log(&format!("The announce of {} waits {:.0} minutes on {}: RNS 1.6 nodes refuse one now, after several in a row less than an hour apart",
+                                        crate::hexrep(dest, false), ((open_at - outbound_time) / 60.0).ceil(), interface.name),
+                                        LOG_NOTICE, false, false);
+                                }
                                 crate::log(&format!("[ANNOUNCE-PACE] queued own announce dest={} iface={} ahead={}",
                                     crate::hexrep(dest, false), interface.name, interface.own_announce_queue.len() - 1),
                                     crate::LOG_DEBUG, false, false);
@@ -4734,9 +4909,11 @@ impl Transport {
                 if let Some(dest) = packet.destination_hash.clone() {
                     for (iface_name, _) in &transmissions {
                         state.announce_sent_at.insert((dest.clone(), iface_name.clone()), outbound_time);
+                        own_announces().sent(&dest, iface_name, &packet.raw, outbound_time);
                     }
                     for iface_name in &queued_own_announces {
                         state.announce_sent_at.insert((dest.clone(), iface_name.clone()), outbound_time);
+                        own_announces().waits(&dest, iface_name, &packet.raw);
                     }
                 }
             }
@@ -7569,7 +7746,7 @@ impl Transport {
     }
 }
 
-fn now() -> f64 {
+pub(crate) fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -10324,10 +10501,18 @@ pub(crate) mod tests {
         assert_eq!(sent(), [[1, 1], [1, 1]]);
         assert_eq!(sent(), [[1, 1], [1, 1]], "held for the rest of the period");
 
-        Transport::announce_stamp_made(&refreshed);
+        // The stamp is a part of what an announce says. Here the app data
+        // stands in for it.
+        let stamp_made = |hash: &[u8]| {
+            assert!(Transport::update_published_app_data(hash, Some(b"stamped".to_vec())));
+            Transport::announce_stamp_made(hash);
+        };
+        stamp_made(&refreshed);
         assert_eq!(sent(), [[2, 2], [1, 1]]);
-        Transport::announce_stamp_made(&only_up_edges);
+        stamp_made(&only_up_edges);
         assert_eq!(sent(), [[2, 2], [2, 2]]);
+        Transport::announce_stamp_made(&refreshed);
+        assert_eq!(sent(), [[2, 2], [2, 2]], "the nodes have what it says");
         Transport::announce_stamp_made(&Identity::get_random_hash());
         assert_eq!(sent(), [[2, 2], [2, 2]], "an address that is not published is not announced");
 
@@ -10477,12 +10662,7 @@ pub(crate) mod tests {
         assert_eq!(count(&captured_a), 2, "an up-edge inside the period after the application's announce is held");
 
         // 5. Once the period has passed, the next up-edge announces again.
-        {
-            let mut state = TRANSPORT.lock().unwrap();
-            state.announce_sent_at.insert((dest_hash.clone(), iface_a.to_string()), 0.0);
-            // Open the pacing window again: the period, not the spacing, is under test.
-            if let Some(i) = state.interfaces.iter_mut().find(|i| i.name == iface_a) { i.own_announce_allowed_at = 0.0; }
-        }
+        announces_age(AUTO_ANNOUNCE_HOLDOFF_SECS);
         Transport::set_interface_online(iface_a, false);
         Transport::set_interface_online(iface_a, true);
         sweep();
@@ -10515,71 +10695,40 @@ pub(crate) mod tests {
         let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let _restore = ReceiptStateRestore::new();
         let _ifaces_restore = InterfacesRestore::new();
-        {
-            let mut state = TRANSPORT.lock().unwrap();
-            state.identity = Some(Identity::new(true));
-            state.published_destinations.clear();
-            state.announce_sent_at.clear();
-            state.up_edge_pending_interfaces.clear();
-            state.last_mgmt_announce = now() + 60.0; // suppress mgmt sweep
-        }
-        let destination = Destination::new_inbound(
-            Some(Identity::new(true)),
-            DestinationType::Single,
-            "return_test".to_string(),
-            vec!["parity".to_string()],
-        )
-        .expect("inbound destination");
-        let dest_hash = destination.hash.clone();
-        Transport::register_destination(destination);
-        Transport::publish_destination(dest_hash.clone(), Some(Duration::from_secs(3900)), None);
-
-        let names = ["test-return-tcp", "test-return-radio"];
-        let captured = names.map(|name| {
-            let captured: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
-            install_sync_outbound_handler(name, captured.clone());
-            let mut stub_config = InterfaceStubConfig::default();
-            stub_config.name = name.to_string();
-            stub_config.repr = name.ends_with("tcp").then(|| "TCPInterface[test/192.0.2.1:4242]".to_string());
-            stub_config.online = Some(false);
-            stub_config.out = true;
-            stub_config.mode = InterfaceStub::MODE_FULL;
-            Transport::register_interface_stub_config(stub_config);
-            captured
-        });
-        // Both drop and return: last heard from `heard` seconds ago, last
-        // announced on `announced` seconds ago. The announces each carries then.
-        let back_after = |heard: f64, announced: f64| {
-            {
-                let mut state = TRANSPORT.lock().unwrap();
-                state.interfaces.iter_mut().for_each(|i| i.last_inbound_at = now() - heard);
-                state.announce_sent_at.values_mut().for_each(|at| *at = now() - announced);
-            }
-            for name in names {
-                Transport::set_interface_online(name, false);
-                Transport::set_interface_online(name, true);
-            }
-            for _ in 0..3 {
-                {
-                    let mut state = TRANSPORT.lock().unwrap();
-                    state.published_last_announced_at = 0.0; // pacing is not under test
-                    state.interfaces.iter_mut().for_each(|i| i.own_announce_allowed_at = 0.0);
-                }
-                Transport::jobs();
-            }
-            captured.each_ref().map(|c| std::mem::take(&mut *c.lock().unwrap()).len())
+        let wires = Wires::new(&["test-return-tcp", "test-return-radio"]);
+        publish("return");
+        wires.all_online(true);
+        let (counts, first) = wires.swept();
+        assert_eq!((counts, first.len()), (vec![1, 1], 1), "the first time up");
+        // `passed` seconds go by, both drop and return, and the last packet on
+        // them came in `heard` seconds ago.
+        let back_after = |passed: f64, heard: f64| {
+            announces_age(passed);
+            TRANSPORT.lock().unwrap().interfaces.iter_mut().for_each(|i| i.last_inbound_at = now() - heard);
+            wires.all_online(false);
+            wires.all_online(true);
+            wires.swept()
         };
-        assert_eq!(back_after(0.0, 0.0), [1, 1], "the first time up");
-        assert_eq!(back_after(660.0, 1200.0), [1, 0], "gone for eleven minutes");
-        assert_eq!(back_after(540.0, 1200.0), [0, 0], "gone for nine: the node gives the path back");
-        assert_eq!(back_after(1200.0, 540.0), [0, 0], "announced nine minutes ago, on a connection that keeps dropping");
-        assert_eq!(back_after(0.0, 3960.0), [1, 1], "the period is over");
+        assert_eq!(back_after(1200.0, 660.0), (vec![1, 0], first.clone()), "gone for eleven minutes: the last one again");
+        assert_eq!(back_after(540.0, 1200.0).0, [0, 0], "announced nine minutes ago, on a connection that keeps dropping");
+        assert_eq!(back_after(600.0, 540.0).0, [0, 0], "gone for nine: the node gives the path back");
+        let (counts, sent) = back_after(1560.0, 0.0);
+        assert_eq!((counts, sent.len()), (vec![1, 1], 1), "the period is over");
+        assert_ne!(sent, first);
 
-        for name in names {
-            uninstall_sync_outbound_handler(name);
-            Transport::deregister_interface_stub(name);
-        }
-        Transport::unpublish_destination(&dest_hash);
+        // With the radio off no other way leads to us, so the last announce
+        // would be no news to a node that heard it from another.
+        Transport::set_interface_online("test-return-radio", false);
+        announces_age(1200.0);
+        TRANSPORT.lock().unwrap().interfaces.iter_mut().for_each(|i| i.last_inbound_at = now() - 660.0);
+        Transport::set_interface_online("test-return-tcp", false);
+        Transport::set_interface_online("test-return-tcp", true);
+        let (counts, newest) = wires.swept();
+        assert_eq!(counts, [1, 0]);
+        assert_ne!(newest, sent);
+        // The radio missed that one.
+        Transport::set_interface_online("test-return-radio", true);
+        assert_eq!(wires.swept(), (vec![0, 1], newest));
     }
 
     /// A spawned TCP/Backbone client, and a client whose initial connect
@@ -10816,6 +10965,298 @@ pub(crate) mod tests {
             state.published_last_announced_at = 0.0; // pacing is not under test
         }
         Transport::jobs();
+    }
+
+    /// As if `secs` had gone by since our announces, on connections that heard
+    /// something all along.
+    fn announces_age(secs: f64) {
+        let mut state = TRANSPORT.lock().unwrap();
+        state.announce_sent_at.values_mut().for_each(|at| *at -= secs);
+        state.published_last_checked -= secs;
+        state.published_last_announced_at -= secs;
+        for iface in state.interfaces.iter_mut() {
+            iface.own_announce_allowed_at -= secs;
+            iface.online_at -= secs;
+            iface.last_inbound_at = now();
+        }
+        own_announces().pass(secs);
+    }
+
+    /// Interfaces with what each of them sends. They go with it.
+    struct Wires {
+        names: Vec<String>,
+        sent: Vec<Arc<Mutex<Vec<Vec<u8>>>>>,
+    }
+
+    impl Wires {
+        /// Offline ones, with nothing published yet. Those named tcp have a
+        /// TCP connection's tunnel.
+        fn new(names: &[&str]) -> Self {
+            {
+                let mut state = TRANSPORT.lock().unwrap();
+                state.identity = Some(Identity::new(true));
+                state.published_destinations.clear();
+                state.announce_sent_at.clear();
+                state.up_edge_pending_interfaces.clear();
+                state.up_edges = None;
+                state.asleep = None;
+                state.last_mgmt_announce = now() + 60.0; // suppress mgmt sweep
+            }
+            let mut wires = Self { names: Vec::new(), sent: Vec::new() };
+            names.iter().for_each(|name| wires.add(name));
+            wires
+        }
+
+        fn add(&mut self, name: &str) {
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            install_sync_outbound_handler(name, captured.clone());
+            self.names.push(name.to_string());
+            self.sent.push(captured);
+            self.register(name, false);
+        }
+
+        fn register(&self, name: &str, online: bool) {
+            let mut stub_config = InterfaceStubConfig::default();
+            stub_config.name = name.to_string();
+            stub_config.repr = name.contains("tcp").then(|| format!("TCPInterface[{name}/192.0.2.1:4242]"));
+            stub_config.online = Some(online);
+            stub_config.out = true;
+            stub_config.mode = InterfaceStub::MODE_FULL;
+            Transport::register_interface_stub_config(stub_config);
+        }
+
+        fn all_online(&self, online: bool) {
+            self.names.iter().for_each(|name| Transport::set_interface_online(name, online));
+        }
+
+        /// What each has sent since this was last asked.
+        fn take(&self) -> Vec<Vec<Vec<u8>>> {
+            self.sent.iter().map(|sent| std::mem::take(&mut *sent.lock().unwrap())).collect()
+        }
+
+        /// How many announces each sends once the sweep has run, and all of
+        /// them, each once.
+        fn swept(&self) -> (Vec<usize>, HashSet<Vec<u8>>) {
+            for _ in 0..4 {
+                TRANSPORT.lock().unwrap().interfaces.iter_mut().for_each(|i| i.own_announce_allowed_at = 0.0);
+                published_sweep();
+            }
+            let sent = self.take();
+            (sent.iter().map(Vec::len).collect(), sent.into_iter().flatten().collect())
+        }
+    }
+
+    impl Drop for Wires {
+        fn drop(&mut self) {
+            for name in &self.names {
+                uninstall_sync_outbound_handler(name);
+                Transport::deregister_interface_stub(name);
+            }
+            let mut state = TRANSPORT.lock().unwrap();
+            state.published_destinations.clear();
+            state.up_edge_gather_secs = 0.0;
+        }
+    }
+
+    /// Registers and publishes a destination that is announced every 65
+    /// minutes, as the apps do.
+    fn publish(aspect: &str) -> Vec<u8> {
+        let destination = Destination::new_inbound(
+            Some(Identity::new(true)),
+            DestinationType::Single,
+            "own_announces".to_string(),
+            vec![aspect.to_string()],
+        )
+        .expect("inbound destination");
+        let hash = destination.hash.clone();
+        Transport::register_destination(destination);
+        Transport::publish_destination(hash.clone(), Some(Duration::from_secs(3900)), None);
+        hash
+    }
+
+    /// One announce goes out on every interface, as RNS sends it: the nodes
+    /// count it once, and each has the direct way to us. Until 2026-12-16 each
+    /// interface got its own, which three nodes linked to each other counted as
+    /// three.
+    #[test]
+    fn one_announce_goes_out_on_every_interface() {
+        let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = ReceiptStateRestore::new();
+        let _ifaces_restore = InterfacesRestore::new();
+        let mut wires = Wires::new(&["test-one-tcp-a", "test-one-tcp-b", "test-one-tcp-c"]);
+        publish("one");
+        wires.all_online(true);
+        // In one sweep, so that no node hears it from another first.
+        published_sweep();
+        let sent = wires.take();
+        assert_eq!(sent.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1, 1]);
+        assert!(sent.iter().all(|s| s == &sent[0]), "the same one on each");
+        let first = sent[0][0].clone();
+
+        // An interface that comes up later carries that one.
+        announces_age(300.0);
+        wires.add("test-one-tcp-d");
+        Transport::set_interface_online("test-one-tcp-d", true);
+        assert_eq!(wires.swept(), (vec![0, 0, 0, 1], HashSet::from([first.clone()])));
+
+        // After the period a new one goes out on all of them.
+        announces_age(3600.0);
+        let (counts, sent) = wires.swept();
+        assert_eq!((counts, sent.len()), (vec![1, 1, 1, 1], 1));
+        assert!(!sent.contains(&first), "another one");
+    }
+
+    /// Interfaces that come up together get the announce together.
+    #[test]
+    fn the_sweep_waits_for_interfaces_that_come_up_together() {
+        let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = ReceiptStateRestore::new();
+        let _ifaces_restore = InterfacesRestore::new();
+        let wires = Wires::new(&["test-gather-tcp-a", "test-gather-tcp-b"]);
+        publish("gather");
+        TRANSPORT.lock().unwrap().up_edge_gather_secs = 0.3;
+        Transport::set_interface_online("test-gather-tcp-a", true);
+        published_sweep();
+        std::thread::sleep(Duration::from_millis(100));
+        Transport::set_interface_online("test-gather-tcp-b", true);
+        std::thread::sleep(Duration::from_millis(250));
+        published_sweep();
+        assert_eq!(wires.take(), [[[0u8; 0]; 0], [[0u8; 0]; 0]], "350 ms after the first, 250 ms after the second");
+        std::thread::sleep(Duration::from_millis(100));
+        published_sweep();
+        let sent = wires.take();
+        assert_eq!((sent[0].len(), &sent[0]), (1, &sent[1]));
+
+        // One that keeps coming and going holds nothing up for longer than
+        // UP_EDGE_GATHER_AT_MOST_SECS.
+        let mut state = TRANSPORT.lock().unwrap();
+        let now_ts = now();
+        state.up_edges = Some((now_ts - UP_EDGE_GATHER_AT_MOST_SECS + 0.1, now_ts));
+        assert!(Transport::interfaces_coming_up_locked(&mut state, now_ts));
+        state.up_edges = Some((now_ts - UP_EDGE_GATHER_AT_MOST_SECS, now_ts));
+        assert!(!Transport::interfaces_coming_up_locked(&mut state, now_ts));
+    }
+
+    /// An RNS 1.6 node takes six announces of an address that come less than an
+    /// hour apart, and refuses the seventh. That one waits for the hour here,
+    /// and then goes out on every interface at once.
+    #[test]
+    fn an_announce_the_nodes_would_refuse_waits() {
+        let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = ReceiptStateRestore::new();
+        let _ifaces_restore = InterfacesRestore::new();
+        let wires = Wires::new(&["test-wait-tcp-a", "test-wait-tcp-b"]);
+        let (often, seldom) = (publish("often"), publish("seldom"));
+        wires.all_online(true);
+        assert_eq!(wires.swept().0, [2, 2]);
+        let mut announced = TRANSPORT.lock().unwrap().destinations.iter().find(|d| d.hash == often).cloned().expect("registered");
+        let mut announce = || announced.announce(None, false, None, None, true).expect("announced");
+        for n in 2..=6 {
+            announces_age(600.0);
+            announce();
+            let (counts, sent) = wires.swept();
+            assert_eq!((counts, sent.len()), (vec![1, 1], 1), "announce {n}");
+        }
+        announces_age(600.0);
+        announce();
+        assert_eq!(wires.swept().0, [0, 0], "the seventh");
+        announces_age(240.0);
+        announce();
+        assert_eq!(wires.swept().0, [0, 0], "the eighth takes its place");
+        assert_eq!(
+            TRANSPORT.lock().unwrap().interfaces.iter().map(|i| i.own_announce_queue.len()).collect::<Vec<_>>(),
+            [1, 1]
+        );
+        // Another address goes by it, 65 minutes after its first.
+        announces_age(100.0);
+        let (counts, sent) = wires.swept();
+        assert_eq!(counts, [1, 1]);
+        assert!(sent.iter().all(|raw| raw[2..18] == seldom[..]), "the other address");
+
+        announces_age(crate::own_announces::TARGET_SECS - 600.0 - 240.0 - 100.0);
+        Transport::jobs();
+        let sent = wires.take();
+        assert_eq!((sent[0].len(), &sent[0]), (1, &sent[1]), "the hour is over");
+        assert_eq!(sent[0][0][2..18], often[..]);
+    }
+
+    /// A phone that closes the app and starts it again within ten minutes
+    /// announces nothing: the nodes have its addresses still, and would count
+    /// it. After ten minutes they don't.
+    #[test]
+    fn a_start_within_ten_minutes_announces_nothing() {
+        let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = ReceiptStateRestore::new();
+        let _ifaces_restore = InterfacesRestore::new();
+        let wires = Wires::new(&["test-start-tcp-a", "test-start-tcp-b"]);
+        let address = publish("start");
+        wires.all_online(true);
+        assert_eq!(wires.swept().0, [1, 1]);
+        let stop = || {
+            // What came in last came in now, so they were up until now.
+            announces_age(0.0);
+            Transport::reset_announce_history();
+            for name in &wires.names {
+                Transport::deregister_interface_stub(name);
+            }
+        };
+        announces_age(1200.0);
+        stop();
+        announces_age(540.0);
+        wires.names.iter().for_each(|name| wires.register(name, true));
+        assert_eq!(wires.swept().0, [0, 0], "nine minutes later");
+        {
+            let state = TRANSPORT.lock().unwrap();
+            let at = state.announce_sent_at[&(address.clone(), wires.names[0].clone())];
+            assert!((now() - at - 1740.0).abs() < 5.0, "the period runs from the announce before the start");
+        }
+
+        stop();
+        announces_age(60.0);
+        // What it says has changed, so the nodes don't have it.
+        assert!(Transport::update_published_app_data(&address, Some(b"another name".to_vec())));
+        wires.names.iter().for_each(|name| wires.register(name, true));
+        let (counts, sent) = wires.swept();
+        assert_eq!((counts, sent.len()), (vec![1, 1], 1), "another name");
+
+        stop();
+        announces_age(600.0);
+        wires.names.iter().for_each(|name| wires.register(name, true));
+        let (counts, sent) = wires.swept();
+        assert_eq!((counts, sent.len()), (vec![1, 1], 1), "ten minutes later");
+    }
+
+    /// A phone learns that a connection is gone only when it wakes, and then
+    /// processes what came in just after it fell asleep. Neither says that the
+    /// connection was up until then.
+    #[test]
+    fn a_connection_lost_in_sleep_was_up_until_the_sleep() {
+        let now_ts = 1_000_000.0;
+        let iface = |online_at: f64, last_inbound_at: f64| InterfaceStub {
+            repr: "TCPInterface[sleep/192.0.2.1:4242]".to_string(),
+            online_at,
+            last_inbound_at,
+            ..InterfaceStub::default()
+        };
+        // Asleep for 25 minutes, until two seconds ago.
+        let slept = Some((now_ts - 1502.0, now_ts - 2.0));
+        let up_until = |iface: &InterfaceStub, asleep| now_ts - Transport::up_until(iface, asleep, now_ts);
+        assert_eq!(up_until(&iface(now_ts - 9000.0, now_ts - 1.0), slept), 1502.0, "a packet processed on waking");
+        assert_eq!(up_until(&iface(now_ts - 9000.0, now_ts - 1800.0), slept), 1800.0, "silent before it");
+        assert_eq!(up_until(&iface(now_ts - 1.5, now_ts - 1.0), slept), 1.0, "a connection made after it");
+        assert_eq!(up_until(&iface(now_ts - 9000.0, now_ts - 5.0), None), 5.0);
+        // It was up after another sleep long ago, so it outlived that one.
+        let long_ago = Some((now_ts - 8000.0, now_ts - 7000.0));
+        assert_eq!(up_until(&iface(now_ts - 9000.0, now_ts - 5.0), long_ago), 5.0);
+        let radio = InterfaceStub { last_inbound_at: 0.0, ..InterfaceStub::default() };
+        assert_eq!(up_until(&radio, slept), 0.0);
+
+        let mut state = TransportState::default();
+        Transport::note_suspension_locked(&mut state, now_ts);
+        Transport::note_suspension_locked(&mut state, now_ts + 59.0);
+        assert_eq!(state.asleep, None);
+        Transport::note_suspension_locked(&mut state, now_ts + 59.0 + ASLEEP_SECS);
+        assert_eq!(state.asleep, Some((now_ts + 59.0, now_ts + 59.0 + ASLEEP_SECS)));
     }
 
     /// An AutoInterface peer is registered online, as the reference does
@@ -11746,6 +12187,35 @@ pub(crate) mod tests {
         );
 
         uninstall_sync_outbound_handler(iface_name);
+    }
+
+    /// RNS sends one tunnel packet for each connection, and RNS 1.6 counts any
+    /// other as a protocol violation.
+    #[test]
+    fn each_connection_carries_one_tunnel_packet() {
+        let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = ReceiptStateRestore::new();
+        let _ifaces_restore = InterfacesRestore::new();
+        let wires = Wires::new(&["test-tunnel-tcp", "test-tunnel-radio"]);
+        let sent = || wires.take().iter().map(Vec::len).collect::<Vec<_>>();
+        Transport::synthesize_tunnel_all_tcp();
+        assert_eq!(sent(), [0, 0], "offline");
+        Transport::synthesize_tunnel("test-tunnel-tcp", "TCPInterface[test-tunnel-tcp/192.0.2.1:4242]");
+        wires.all_online(true);
+        for _ in 0..3 {
+            // Before each link, and from the read loop of the connection.
+            Transport::synthesize_tunnel_all_tcp();
+            Transport::synthesize_tunnel("test-tunnel-tcp", "TCPInterface[test-tunnel-tcp/192.0.2.1:4242]");
+        }
+        assert_eq!(sent(), [1, 0]);
+        wires.all_online(false);
+        wires.all_online(true);
+        Transport::synthesize_tunnel_all_tcp();
+        assert_eq!(sent(), [1, 0], "another connection");
+        // One that took the last one's place before that was found lost.
+        Transport::set_interface_online("test-tunnel-tcp", true);
+        Transport::synthesize_tunnel_all_tcp();
+        assert_eq!(sent(), [1, 0]);
     }
 
     /// Regression detector for the cold-start tunnel-synthesis ordering bug.

@@ -995,34 +995,15 @@ impl BackboneClientInterface {
             loop {
                 thread::sleep(Duration::from_secs(Self::HEARTBEAT_INTERVAL));
 
-                let (detached, online, initiator, iname, irepr) = {
-                    let iface = match interface.lock() {
-                        Ok(guard) => guard,
-                        Err(_) => break,
-                    };
-                    (
-                        iface.detached,
-                        iface.base.online,
-                        iface.initiator,
-                        iface.base.name.clone().unwrap_or_default(),
-                        iface.to_string(),
-                    )
-                };
-
-                if detached || !initiator {
+                let Ok(mut iface) = interface.lock() else { break };
+                if iface.detached || !iface.initiator {
                     break;
                 }
-                if !online {
-                    continue;
+                // An empty frame, as TcpClientInterface::start_heartbeat_loop
+                // writes it and for the same reasons.
+                if iface.base.online {
+                    let _ = iface.process_outgoing(Vec::new());
                 }
-
-                crate::log(
-                    &format!("[HEARTBEAT] iface={} synthesize_tunnel", iname),
-                    crate::LOG_DEBUG,
-                    false,
-                    false,
-                );
-                crate::transport::Transport::synthesize_tunnel(&iname, &irepr);
             }
 
             if let Ok(mut iface) = interface.lock() {
