@@ -21,8 +21,14 @@ settings. A connection marked x can be cut:
      another way. RNS 1.6 drops that question if it has no stamp.
   5  The gateway is started again with nothing in its storage, and near asks it
      for the path to far. The gateway passes near's question on, stamp and all.
+  6  near asks for an unknown address with a tag of 10 bytes, as PHP nodes did,
+     and the gateway passes that on as a request of a length RNS 1.6 knows.
+  7  near sends the announce of an address that isn't its own, as an RFed node
+     does for a Distro, and the same one again 106 minutes later. RNS 1.6 has
+     forgotten the unused path by then, and learns it again.
 
 Exit 0 only if every step passes and no stock end counted a protocol violation.
+macOS only, for the clock of the last step.
 """
 import os
 import shutil
@@ -30,7 +36,7 @@ import signal
 import sys
 import time
 
-from announce_limit import Line
+from announce_limit import Clock, Line, follow_clock
 from ratchet_interop import START_CEILING_S, Fail, Proc, claim_port, emit, release_ports
 
 STAMP_CEILING_S = 300
@@ -49,6 +55,7 @@ def tell_violations():
 
 
 def node(config_dir):
+    follow_clock()
     import RNS
     from RNS.Interfaces.Interface import Interface
     tell_violations()
@@ -59,10 +66,22 @@ def node(config_dir):
         return received_path_request(self, *args, **kwargs)
 
     Interface.received_path_request = asked
+    path_requests = RNS.Destination.hash(None, "rnstransport", "path", "request")
+    inbound = RNS.Transport.inbound
+
+    def came(raw, *args, **kwargs):     # called with every packet, before any check
+        if raw[2:18] == path_requests:
+            emit(f"@@QUESTION {raw[19:35].hex()} {len(raw) - 19} bytes")
+        return inbound(raw, *args, **kwargs)
+
+    RNS.Transport.inbound = came
     RNS.Reticulum(config_dir)
     emit(f"@@NODE rns={RNS.__version__}")
     for line in sys.stdin:
-        if line.strip() == "QUIT":
+        words = line.split()
+        if words[0] == "HAS":
+            emit(f"@@{'PATH' if RNS.Transport.has_path(bytes.fromhex(words[1])) else 'NOPATH'} {words[1]}")
+        elif words[0] == "QUIT":
             os._exit(0)
 
 
@@ -97,10 +116,26 @@ def peer(config_dir):
         RNS.Link(destination, established_callback=up,
                  closed_callback=lambda link: None if proven else emit(f"@@REFUSED {text}"))
 
+    distro = RNS.Destination(RNS.Identity(), RNS.Destination.IN, RNS.Destination.SINGLE, "interop", "distro")
+    RNS.Transport.deregister_destination(distro)
+    handed_in = None
+
     for line in sys.stdin:
         words = line.split()
         if words[0] == "ANNOUNCE":
             own.announce()
+        elif words[0] == "DISTRO":
+            handed_in = handed_in or distro.announce(send=False).data
+            to = RNS.Destination(distro.identity, RNS.Destination.OUT, RNS.Destination.SINGLE, "interop", "distro")
+            RNS.Packet(to, handed_in, packet_type=RNS.Packet.ANNOUNCE, create_receipt=False,
+                       attached_interface=RNS.Transport.interfaces[0]).send()
+            emit(f"@@DISTRO {distro.hash.hex()}")
+        elif words[0] == "SHORT":
+            requests = RNS.Destination(None, RNS.Destination.OUT, RNS.Destination.PLAIN, "rnstransport", "path", "request")
+            data = os.urandom(16 + 16 + 10)
+            RNS.Packet(requests, data, packet_type=RNS.Packet.DATA, transport_type=RNS.Transport.BROADCAST,
+                       header_type=RNS.Packet.HEADER_1).send()
+            emit(f"@@SHORT {data[:16].hex()}")
         elif words[0] == "PATH":
             found = RNS.Transport.await_path(bytes.fromhex(words[1]), timeout=10)
             emit(f"@@{'PATH' if found else 'NOPATH'} {words[1]}")
@@ -138,7 +173,7 @@ def client(name, port):
 
 def run(rnsd, work):
     py, me = sys.executable, os.path.abspath(__file__)
-    procs, passed = [], []
+    procs, passed, clock = [], [], Clock(work)
     gateway_port, node_port = claim_port(), claim_port()
     near_line, gateway_line = Line(gateway_port), Line(node_port)
 
@@ -150,7 +185,7 @@ def run(rnsd, work):
         # In gateway mode it asks on for what its devices ask. -vvv: it says what it does with a tunnel packet.
         folder = os.path.join(work, "gateway")
         config(folder, True, server("Devices", gateway_port, "mode = gateway"), client("Out", gateway_line.port))
-        started = start(name, [rnsd, "--config", folder, "-vvv"])
+        started = start(name, [*clock.command, rnsd, "--config", folder, "-vvv"])
         started.expect(r"Started rnsd-rust", f"{name} ready", START_CEILING_S)
         return started
 
@@ -232,6 +267,36 @@ def run(rnsd, work):
             raise Fail("near got no path to far")
         sends(near, far, far_dest, "by-a-new-path")
         step("a device's question is passed on")
+
+        near.send("SHORT")
+        unknown = near.expect(r"^@@SHORT (\S+)$", "near asks with a short tag").group(1)
+        length = stock.expect(rf"^@@QUESTION {unknown} (\d+) bytes$", "the gateway passes it on", 15).group(1)
+        if length != "48":
+            raise Fail(f"the gateway passed on {length} bytes")
+        step("a question with a short tag is passed on at full length")
+
+        def path_to(address):
+            stock.send(f"HAS {address}")
+            return stock.expect(rf"^@@(PATH|NOPATH) {address}$", "node looks for the path", 5).group(1) == "PATH"
+
+        def becomes(wanted, address, what, ceiling):
+            deadline = time.time() + ceiling
+            while path_to(address) != wanted:
+                if time.time() > deadline:
+                    raise Fail(f"{what}: not within {ceiling} s")
+                time.sleep(0.5)
+
+        near.send("DISTRO")
+        distro = near.expect(r"^@@DISTRO (\S+)$", "the Distro's announce", STAMP_CEILING_S).group(1)
+        becomes(True, distro, "node hears of the Distro", 15)
+        time.sleep(15)      # each node passes an announce on a second time, some 5 s after the first
+        clock.forward(105 * 60 + 5)
+        if checks:
+            becomes(False, distro, "node forgets a path nobody used", 15)
+        clock.forward(55)
+        near.send("DISTRO")
+        becomes(True, distro, "node hears of the Distro again", 15)
+        step("a repeated announce goes out again after 106 minutes")
 
         # RNS 1.5.2 takes a request with a stamp, as 1.6 sends it too, but counts one.
         told = [f"{p.name}: {line}" for p in (stock, near, far) for line in p.between(0, p.mark(), r"^@@VIOLATION ")]

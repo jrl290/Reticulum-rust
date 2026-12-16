@@ -71,13 +71,38 @@ def lives(hours):
     }
 
 
-# --- the nodes ---------------------------------------------------------------
+# --- the clock ---------------------------------------------------------------
 
-def hub(config_dir):
+class Clock:
+    """Puts the wall clock of this run's child processes ahead: the stock ones call follow_clock,
+    and a binary is started by `command`, with announce_limit_clock.c loaded."""
+
+    def __init__(self, work):
+        self.ahead = 0.0
+        path = os.path.join(work, "clock")
+        with open(path, "wb") as f:
+            f.write(struct.pack("d", 0.0))
+        with open(path, "r+b") as f:
+            self.page = mmap.mmap(f.fileno(), 8)
+        os.environ["ANNOUNCE_LIMIT_CLOCK"] = path
+        self.command = ["/usr/bin/env", f"DYLD_INSERT_LIBRARIES={os.path.join(work, 'clock.dylib')}"]
+
+    def forward(self, seconds):
+        self.ahead += seconds
+        self.page[:8] = struct.pack("d", self.ahead)
+
+
+def follow_clock():
     with open(os.environ["ANNOUNCE_LIMIT_CLOCK"], "rb") as f:
         ahead = mmap.mmap(f.fileno(), 8, prot=mmap.PROT_READ)
     real_time = time.time
     time.time = lambda: real_time() + struct.unpack("d", ahead[:8])[0]
+
+
+# --- the nodes ---------------------------------------------------------------
+
+def hub(config_dir):
+    follow_clock()
     import RNS
     from RNS.Interfaces.Interface import Interface
     from RNS.Storage import AnnounceRateTable
@@ -246,17 +271,11 @@ def config(transport, interfaces):
 
 def run(work, binary):
     hours = int(os.environ.get("ANNOUNCE_LIMIT_HOURS", "8"))
-    clock_path = os.path.join(work, "clock")
-    with open(clock_path, "wb") as f:
-        f.write(struct.pack("d", 0.0))
-    clock_file = open(clock_path, "r+b")
-    clock = mmap.mmap(clock_file.fileno(), 8)
-    os.environ["ANNOUNCE_LIMIT_CLOCK"] = clock_path
-    ahead, started = 0.0, time.time()
+    clock, started = Clock(work), time.time()
     hubs, phones = [], []
 
     def now():
-        return time.time() - started + ahead
+        return time.time() - started + clock.ahead
 
     try:
         ports = [claim_port() for _ in HUBS]
@@ -283,7 +302,7 @@ def run(work, binary):
             ids.append(found.group(1))
         emit(f"three nodes, stock RNS {found.group(2)}")
 
-        command = ["/usr/bin/env", f"DYLD_INSERT_LIBRARIES={os.path.join(work, 'clock.dylib')}", binary]
+        command = [*clock.command, binary]
         for number, (name, (events, allowed)) in enumerate(lives(hours).items()):
             phone = Phone(name, events, allowed, number, work, command, ports)
             phones.append(phone)
@@ -331,8 +350,7 @@ def run(work, binary):
         sampled = begun
         for at, number, event in day:
             while (left := at - (now() - begun)) > 0:
-                ahead += min(STEP_S, left)
-                clock[:8] = struct.pack("d", ahead)
+                clock.forward(min(STEP_S, left))
                 time.sleep(STEP_PAUSE_S)
                 here = now()
                 sample(here - sampled)
