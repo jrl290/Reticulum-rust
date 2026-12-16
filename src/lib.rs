@@ -22,6 +22,7 @@ pub(crate) mod known_destinations;
 pub mod interface_writer;
 pub mod interfaces;
 pub mod link;
+pub mod network_stamps;
 pub mod lxstamper;
 pub mod packet;
 pub mod send_assertion;

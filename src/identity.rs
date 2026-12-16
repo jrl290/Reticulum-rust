@@ -822,12 +822,26 @@ impl Identity {
     /// a repeated announce writes nothing. The map is updated even when the
     /// write fails; the error is returned.
     pub fn remember_destination(destination_hash: &[u8], public_key: &[u8], app_data: Option<Vec<u8>>) -> Result<(), String> {
+        let link_cost = Self::recall_link_cost(destination_hash);
+        Self::remember_announce(destination_hash, public_key, app_data, link_cost)
+    }
+
+    /// [`Identity::remember_destination`] for an announce: also the link cost
+    /// it named beside its network stamp (crate::network_stamps), None when
+    /// it named none.
+    pub(crate) fn remember_announce(
+        destination_hash: &[u8],
+        public_key: &[u8],
+        app_data: Option<Vec<u8>>,
+        link_cost: Option<u16>,
+    ) -> Result<(), String> {
         let mut known = KNOWN_DESTINATIONS.lock().unwrap();
         known.ensure_loaded();
         let Some(entry) = crate::known_destinations::merge(
             known.map.get(destination_hash),
             public_key,
             app_data,
+            link_cost,
             unix_now_secs(),
         ) else {
             return Ok(());
@@ -878,6 +892,14 @@ impl Identity {
         known.map.get(destination_hash).and_then(|entry| entry.app_data.clone())
     }
 
+    /// The link cost the destination's last announce named, in 1/256 of a
+    /// bit; None when it named none (crate::network_stamps).
+    pub fn recall_link_cost(destination_hash: &[u8]) -> Option<u16> {
+        let mut known = KNOWN_DESTINATIONS.lock().unwrap();
+        known.ensure_loaded();
+        known.map.get(destination_hash).and_then(|entry| entry.link_cost)
+    }
+
     pub fn recall_public_key(destination_hash: &[u8]) -> Option<Vec<u8>> {
         let mut known = KNOWN_DESTINATIONS.lock().unwrap();
         known.ensure_loaded();
@@ -893,6 +915,7 @@ impl Identity {
         known.map.insert(destination_hash.to_vec(), KnownDestination {
             public_key: public_key.to_vec(),
             app_data: None,
+            link_cost: None,
             last_seen: unix_now_secs(),
         });
     }

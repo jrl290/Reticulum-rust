@@ -845,7 +845,7 @@ impl Destination {
 		tag: Option<Vec<u8>>,
 	) -> Result<Vec<u8>, String> {
 		// Determine app data to include
-		let announce_app_data = if let Some(data) = app_data {
+		let mut announce_app_data = if let Some(data) = app_data {
 			data.to_vec()
 		} else if let Some(default_data) = &self.default_app_data {
 			default_data.clone()
@@ -872,6 +872,11 @@ impl Destination {
 		let identity = self.identity.as_ref()
 			.ok_or("Cannot announce destination without identity")?;
 		let public_key = identity.get_public_key()?;
+		
+		// The network stamp goes after the app data, inside what is signed
+		if let Some(extension) = crate::network_stamps::announce_extension(&self.hash, &public_key, &self.name_hash) {
+			announce_app_data.extend_from_slice(&extension);
+		}
 		
 		// Generate random hash: 5 random bytes + 5 bytes timestamp
 		let random_bytes = crate::identity::get_random_hash();
@@ -1511,6 +1516,33 @@ mod tests {
 		assert_eq!(resolved.hash, destination.hash);
 
 		Identity::forget_destination_in_memory(&destination.hash);
+	}
+
+	/// The network stamp ends the announce, under its signature (RNS 1.6.2
+	/// `_announce`).
+	#[test]
+	fn an_announce_ends_in_its_stamp_and_signs_it() {
+		let _test_guard = crate::transport::tests::TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+		let identity = Identity::new(true);
+		let mut destination = Destination::new_inbound(
+			Some(identity.clone()),
+			DestinationType::Single,
+			"stamped".to_string(),
+			vec!["test".to_string()],
+		)
+		.expect("destination");
+		let app_data_after_signature = |destination: &mut Destination| {
+			let packet = destination.announce(Some(b"name"), false, None, None, false).expect("announce").expect("packet");
+			let key = identity.get_public_key().unwrap();
+			assert!(Identity::validate_announce(&packet.data, Some(&destination.hash), Some(&key), packet.context_flag));
+			packet.data[64 + 10 + 10 + 64..].to_vec()
+		};
+		assert_eq!(app_data_after_signature(&mut destination), b"name");
+
+		let _stamping = crate::network_stamps::tests::StampingFor::kept_announces();
+		crate::network_stamps::tests::keep_stamp(&destination.hash, [0x55; 14]);
+		let expected = [&b"name"[..], &[0xC1, 0x00], &[0x55; 14], &[0x00, 0x00]].concat();
+		assert_eq!(app_data_after_signature(&mut destination), expected);
 	}
 
 	/// A1: RNS/Destination.py:415 `receive()` never handles REQUEST — a DATA

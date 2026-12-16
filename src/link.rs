@@ -171,7 +171,7 @@ enum LinkMsg {
     SendPacket(Vec<u8>, Reply<Result<(), LinkGone>>),
     SendPacketWithReceipt(Vec<u8>, Reply<Result<Option<crate::packet::PacketReceipt>, LinkGone>>),
     Identify(Identity, Reply<Result<(), LinkGone>>),
-    Initiate(Reply<Result<(), LinkGone>>),
+    Initiate(crate::network_stamps::LinkKeys, Reply<Result<(), LinkGone>>),
 
     // --- Resource operations ---
     ReadyForNewResource(Reply<bool>),
@@ -473,9 +473,18 @@ impl LinkHandle {
 
     /// Initiate the link handshake (outbound links only).
     /// Updates the cached link_id with the real value set by the handshake.
+    ///
+    /// The link's keys are its request's network stamp. They are searched for
+    /// here, on the caller's thread, so that the link's own goes on answering.
+    /// A link whose keys are not found is closed, as in RNS/Link.py.
     pub fn initiate(&self) -> Result<(), LinkGone> {
+        let keys = crate::network_stamps::link_keys(&self.dest_hash).map_err(|e| {
+            crate::log(&format!("Link to {} not requested: {}", crate::hexrep(&self.dest_hash, false), e), crate::LOG_NOTICE, false, false);
+            self.teardown();
+            LinkGone
+        })?;
         let (tx, rx) = oneshot();
-        self.tx.send(LinkMsg::Initiate(tx)).map_err(|_| LinkGone)?;
+        self.tx.send(LinkMsg::Initiate(keys, tx)).map_err(|_| LinkGone)?;
         rx.recv().map_err(|_| LinkGone)?
     }
 
@@ -1102,7 +1111,7 @@ fn actor_handle_message(link: &mut Link, rx: &mpsc::Receiver<LinkMsg>, self_hand
             let result = link.identify(&identity).map_err(|_| LinkGone);
             let _ = reply.send(result);
         }
-        LinkMsg::Initiate(reply) => {
+        LinkMsg::Initiate(keys, reply) => {
             // Three-step initiation so a LINKPROOF arriving on the
             // wire (which can happen the instant `packet.send()`
             // returns, or even slightly before for loopback paths)
@@ -1115,7 +1124,7 @@ fn actor_handle_message(link: &mut Link, rx: &mpsc::Receiver<LinkMsg>, self_hand
             //      packet hits the wire.
             //   3. `initiate_send` performs the (potentially
             //      blocking) `packet.send()`.
-            match link.initiate_prepare() {
+            match link.initiate_prepare(keys) {
                 Ok(packet) => {
                     let new_id = link.link_id.clone();
                     if let Ok(mut id) = self_handle.id.lock() {
@@ -2287,11 +2296,12 @@ impl Link {
     }
 
     pub fn initiate(&mut self) -> Result<(), String> {
-        let packet = self.initiate_prepare()?;
+        let dest_hash = self.destination.lock().map_err(|_| "Destination lock poisoned")?.hash.clone();
+        let packet = self.initiate_prepare(crate::network_stamps::link_keys(&dest_hash)?)?;
         self.initiate_send(packet)
     }
 
-    /// First half of `initiate()`: generate ephemeral keys, build the LR
+    /// First half of `initiate()`: take the link's keys, build the LR
     /// packet, derive the link_id, and register the link with `Transport`.
     /// Returns the prepared packet for the caller to send.
     ///
@@ -2300,26 +2310,15 @@ impl Link {
     /// LINKPROOF race back in. Without this split, the cached id stays at
     /// its placeholder value (see `new_outbound`/`new_inbound`), causing
     /// runtime registry collisions and dropped LINKPROOFs.
-    pub fn initiate_prepare(&mut self) -> Result<Packet, String> {
+    pub fn initiate_prepare(&mut self, keys: crate::network_stamps::LinkKeys) -> Result<Packet, String> {
         if !self.initiator {
             return Err("Cannot initiate inbound link".to_string());
         }
 
-        let mut x25519_private = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut x25519_private);
-        let x25519_public = X25519PublicKey::from(&X25519PrivateKey::from(x25519_private));
-
-        let signing_identity = Identity::new(true);
-        let signing_private = signing_identity.get_private_key()?;
-        let signing_public = signing_identity.get_public_key()?;
-        if signing_private.len() != 64 || signing_public.len() != 64 {
-            return Err("Invalid generated key sizes for link initiation".to_string());
-        }
-
-        self.prv_bytes = Some(x25519_private.to_vec());
-        self.pub_bytes = Some(x25519_public.as_bytes().to_vec());
-        self.sig_prv_bytes = Some(signing_private[32..64].to_vec());
-        self.sig_pub_bytes = Some(signing_public[32..64].to_vec());
+        self.prv_bytes = Some(keys.x25519_private.to_vec());
+        self.pub_bytes = Some(keys.x25519_public.to_vec());
+        self.sig_prv_bytes = Some(keys.ed25519_private.to_vec());
+        self.sig_pub_bytes = Some(keys.ed25519_public.to_vec());
 
         let mut request_data = self.pub_bytes.clone().ok_or("Missing link public key")?;
         request_data.extend_from_slice(&self.sig_pub_bytes.clone().ok_or("Missing link signing public key")?);
@@ -5411,6 +5410,36 @@ mod tests {
         assert!(pack_response(&[1; 16], &[0xc3]).is_ok());
         assert!(pack_response(&[1; 16], &[0xc3, 0xc3]).is_err(), "a response with bytes after its value is refused");
         assert!(pack_response(&[1; 16], &[0xc4, 0x05, 0x01]).is_err(), "a response that is no value is refused");
+    }
+
+    /// RNS 1.6.2 reads a link request's network stamp from its keys: the first
+    /// 32 bytes, over the address and the next 32. The request does not grow.
+    #[test]
+    fn a_link_request_carries_the_keys_found_for_it() {
+        let _test_guard = crate::transport::tests::TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let destination = Destination::new_outbound(
+            Some(Identity::new(true)),
+            DestinationType::Single,
+            "stamped".to_string(),
+            vec!["test".to_string()],
+        )
+        .expect("destination");
+        let address = destination.hash.clone();
+        let key = destination.identity.as_ref().unwrap().get_public_key().unwrap();
+        // What its announce named: 4, so that a debug build finds it at once.
+        Identity::remember_announce(&address, &key, None, Some(1024)).unwrap();
+        let _stamping = crate::network_stamps::tests::StampingFor::kept_announces();
+
+        let keys = crate::network_stamps::link_keys(&address).expect("keys");
+        let mut link = Link::new_outbound(destination, MODE_DEFAULT).expect("link");
+        let request = link.initiate_prepare(keys.clone()).expect("request");
+
+        assert_eq!(request.data.len(), 32 + 32 + 3);
+        assert_eq!(request.data[..64], [keys.x25519_public, keys.ed25519_public].concat()[..]);
+        assert!(crate::network_stamps::is_worth(&[&address[..], &request.data[32..64]].concat(), &request.data[..32], 1024));
+        assert_eq!(link.prv_bytes, Some(keys.x25519_private.to_vec()));
+        assert_eq!(link.sig_prv_bytes, Some(keys.ed25519_private.to_vec()));
+        Identity::forget_destination_in_memory(&address);
     }
 
     /// The hand-packed link DATA packet behind `send_packet` and

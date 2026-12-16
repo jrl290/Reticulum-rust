@@ -60,6 +60,13 @@ base64 = { version = "0.22", optional = true }
 serde_json = { version = "1.0", optional = true }
 prns-ble = { path = "prns-ble", optional = true }
 
+# SHA-256 with the processor's own instructions, which sha2 0.10 uses on ARM
+# only with this feature (it asks the processor at run time). An announce
+# stamp takes 33 million hashes on average: 0.8 s on one core of an M1 with
+# them, 6.8 s without (test-harnesses/stampbench, one thread, midstate).
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+
 [dev-dependencies]
 data-encoding = "2.5"
 serde_json = "1.0"

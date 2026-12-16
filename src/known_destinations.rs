@@ -1,8 +1,8 @@
-//! Known destinations: destination hash → announced public key and app data,
-//! persisted in SQLite (`known_destinations.sqlite3` in the storage path).
+//! Known destinations: destination hash → announced public key, app data and
+//! link cost, persisted in SQLite (`known_destinations.sqlite3` in the storage path).
 //!
-//! One row per destination, written only when a destination is new, its key
-//! or app data changed, or its stored last-seen time is an hour old
+//! One row per destination, written only when a destination is new, its key,
+//! app data or link cost changed, or its stored last-seen time is an hour old
 //! ([`merge`]), so a repeated announce costs nothing. SQLite in WAL mode
 //! commits each row on its own; a process killed at any point leaves the
 //! database whole, missing at most the row being written.
@@ -40,32 +40,38 @@ pub(crate) const LAST_SEEN_REFRESH_SECS: u64 = 3600;
 pub(crate) struct KnownDestination {
     pub public_key: Vec<u8>,
     pub app_data: Option<Vec<u8>>,
+    /// What its last announce asks of a link request, in 1/256 of a bit; None
+    /// when that announce named no cost (crate::network_stamps).
+    pub link_cost: Option<u16>,
     /// Unix seconds this destination was last announced, as stored (so
     /// accurate to [`LAST_SEEN_REFRESH_SECS`]).
     pub last_seen: u64,
 }
 
-/// What an announce of `public_key` (with `app_data`, when it carried any)
-/// makes of `existing`: the entry to store, or None when storage already
+/// What an announce of `public_key` (with `app_data`, when it carried any,
+/// and the `link_cost` it named) makes of `existing`: the entry to store, or None when storage already
 /// holds it. An announce without app data keeps the app data known.
 pub(crate) fn merge(
     existing: Option<&KnownDestination>,
     public_key: &[u8],
     app_data: Option<Vec<u8>>,
+    link_cost: Option<u16>,
     now: u64,
 ) -> Option<KnownDestination> {
     let Some(existing) = existing else {
-        return Some(KnownDestination { public_key: public_key.to_vec(), app_data, last_seen: now });
+        return Some(KnownDestination { public_key: public_key.to_vec(), app_data, link_cost, last_seen: now });
     };
     let key_changed = existing.public_key != public_key;
     let app_data_changed = app_data.is_some() && existing.app_data != app_data;
+    let link_cost_changed = existing.link_cost != link_cost;
     let stale = now.saturating_sub(existing.last_seen) >= LAST_SEEN_REFRESH_SECS;
-    if !(key_changed || app_data_changed || stale) {
+    if !(key_changed || app_data_changed || link_cost_changed || stale) {
         return None;
     }
     Some(KnownDestination {
         public_key: public_key.to_vec(),
         app_data: if app_data.is_some() { app_data } else { existing.app_data.clone() },
+        link_cost,
         last_seen: now,
     })
 }
@@ -120,10 +126,17 @@ impl KnownDestinationStore {
                  destination_hash BLOB PRIMARY KEY NOT NULL,
                  public_key       BLOB NOT NULL,
                  app_data         BLOB,
-                 last_seen        INTEGER NOT NULL
+                 last_seen        INTEGER NOT NULL,
+                 link_cost        INTEGER
              ) WITHOUT ROWID;",
         )
         .map_err(|e| e.to_string())?;
+        // A database from before 2026-12-15 has no link costs. A build from
+        // before then reads and writes one that has.
+        if conn.prepare("SELECT link_cost FROM known_destinations").is_err() {
+            conn.execute_batch("ALTER TABLE known_destinations ADD COLUMN link_cost INTEGER")
+                .map_err(|e| e.to_string())?;
+        }
         // A file that is not a database fails here, not on first use.
         conn.query_row("SELECT count(*) FROM known_destinations", [], |_| Ok(()))
             .map_err(|e| e.to_string())?;
@@ -133,7 +146,7 @@ impl KnownDestinationStore {
     fn load_all(&self) -> Result<HashMap<Vec<u8>, KnownDestination>, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT destination_hash, public_key, app_data, last_seen FROM known_destinations")
+            .prepare("SELECT destination_hash, public_key, app_data, last_seen, link_cost FROM known_destinations")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |row| {
@@ -143,6 +156,7 @@ impl KnownDestinationStore {
                         public_key: row.get(1)?,
                         app_data: row.get(2)?,
                         last_seen: row.get::<_, i64>(3)?.max(0) as u64,
+                        link_cost: row.get(4)?,
                     },
                 ))
             })
@@ -154,13 +168,14 @@ impl KnownDestinationStore {
     pub fn put(&self, destination_hash: &[u8], entry: &KnownDestination) -> Result<(), String> {
         self.conn
             .execute(
-                "INSERT INTO known_destinations (destination_hash, public_key, app_data, last_seen)
-                 VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO known_destinations (destination_hash, public_key, app_data, last_seen, link_cost)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(destination_hash) DO UPDATE SET
                      public_key = excluded.public_key,
                      app_data   = excluded.app_data,
-                     last_seen  = excluded.last_seen",
-                params![destination_hash, entry.public_key, entry.app_data, entry.last_seen as i64],
+                     last_seen  = excluded.last_seen,
+                     link_cost  = excluded.link_cost",
+                params![destination_hash, entry.public_key, entry.app_data, entry.last_seen as i64, entry.link_cost],
             )
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -314,7 +329,7 @@ mod tests {
     }
 
     fn entry(key: u8, app_data: Option<&[u8]>, last_seen: u64) -> KnownDestination {
-        KnownDestination { public_key: vec![key; 64], app_data: app_data.map(|a| a.to_vec()), last_seen }
+        KnownDestination { public_key: vec![key; 64], app_data: app_data.map(|a| a.to_vec()), link_cost: None, last_seen }
     }
 
     fn files_starting(dir: &Path, prefix: &str) -> Vec<PathBuf> {
@@ -438,19 +453,56 @@ mod tests {
     #[test]
     fn a_repeated_announce_writes_nothing() {
         let known = entry(1, Some(b"x"), 1_000);
-        assert_eq!(merge(None, &[1; 64], None, 5), Some(entry(1, None, 5)), "new: stored");
-        assert_eq!(merge(Some(&known), &[1; 64], None, 1_010), None, "same key, no app data");
-        assert_eq!(merge(Some(&known), &[1; 64], Some(b"x".to_vec()), 1_010), None, "same app data");
+        assert_eq!(merge(None, &[1; 64], None, None, 5), Some(entry(1, None, 5)), "new: stored");
+        assert_eq!(merge(Some(&known), &[1; 64], None, None, 1_010), None, "same key, no app data");
+        assert_eq!(merge(Some(&known), &[1; 64], Some(b"x".to_vec()), None, 1_010), None, "same app data");
         assert_eq!(
-            merge(Some(&known), &[1; 64], Some(b"y".to_vec()), 1_010),
+            merge(Some(&known), &[1; 64], Some(b"y".to_vec()), None, 1_010),
             Some(entry(1, Some(b"y"), 1_010)),
             "app data changed"
         );
-        assert_eq!(merge(Some(&known), &[2; 64], None, 1_010), Some(entry(2, Some(b"x"), 1_010)), "key changed; app data kept");
+        assert_eq!(merge(Some(&known), &[2; 64], None, None, 1_010), Some(entry(2, Some(b"x"), 1_010)), "key changed; app data kept");
+        let asking = KnownDestination { link_cost: Some(3200), ..entry(1, Some(b"x"), 1_010) };
+        assert_eq!(merge(Some(&known), &[1; 64], None, Some(3200), 1_010), Some(asking.clone()), "link cost changed");
+        assert_eq!(merge(Some(&asking), &[1; 64], None, Some(3200), 1_020), None, "same link cost");
+        assert_eq!(merge(Some(&asking), &[1; 64], None, None, 1_020), Some(entry(1, Some(b"x"), 1_020)), "no link cost named any more");
         assert_eq!(
-            merge(Some(&known), &[1; 64], None, 1_000 + LAST_SEEN_REFRESH_SECS),
+            merge(Some(&known), &[1; 64], None, None, 1_000 + LAST_SEEN_REFRESH_SECS),
             Some(entry(1, Some(b"x"), 1_000 + LAST_SEEN_REFRESH_SECS)),
             "last seen an hour old"
         );
+    }
+
+    /// A database of the build before link costs is taken over as it is, and
+    /// that build's statements still work on it afterwards.
+    #[test]
+    fn a_database_without_link_costs_gains_them() {
+        let dir = temp_dir("link-cost");
+        let older_writes = |conn: &Connection, hash: u8| {
+            conn.execute(
+                "INSERT INTO known_destinations (destination_hash, public_key, app_data, last_seen) VALUES (?1, ?2, ?3, ?4)",
+                params![vec![hash; 16], vec![hash; 64], Some(vec![hash]), 100i64],
+            )
+            .unwrap();
+        };
+        {
+            let conn = Connection::open(dir.join(DB_FILE)).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE known_destinations (destination_hash BLOB PRIMARY KEY, public_key BLOB NOT NULL, app_data BLOB, last_seen INTEGER NOT NULL) WITHOUT ROWID;",
+            )
+            .unwrap();
+            older_writes(&conn, 1);
+        }
+        let asking = KnownDestination { link_cost: Some(0), ..entry(2, None, 200) };
+        {
+            let (store, map) = KnownDestinationStore::open(&dir).unwrap();
+            assert_eq!(map[&vec![1; 16]], entry(1, Some(&[1]), 100));
+            store.put(&[2; 16], &asking).unwrap();
+        }
+        older_writes(&Connection::open(dir.join(DB_FILE)).unwrap(), 3);
+        let (_, map) = KnownDestinationStore::open(&dir).unwrap();
+        assert_eq!(map[&vec![2; 16]], asking);
+        assert_eq!(map[&vec![3; 16]], entry(3, Some(&[3]), 100));
+        fs::remove_dir_all(dir).ok();
     }
 }

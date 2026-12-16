@@ -743,6 +743,18 @@ pub struct BlackholeEntry {
     pub reason: Option<String>,
 }
 
+/// What ends a stamped path request (crate::network_stamps).
+type RequestExtension = [u8; crate::network_stamps::REQUEST_EXTENSION_LEN];
+
+/// Where a path request's network stamp comes from.
+enum RequestStamp {
+    /// This process asks: one is made, if it stamps its requests.
+    Make,
+    /// Someone else asks, and this is what came with the request. A stamp is
+    /// never made for another.
+    Received(Option<RequestExtension>),
+}
+
 pub type AnnounceCallback = Arc<dyn Fn(&[u8], &Identity, &[u8], Option<Vec<u8>>, bool) + Send + Sync>;
 
 /// Library-managed publication record for a local destination.
@@ -1331,7 +1343,9 @@ impl Transport {
         Some(packet.data[start..end].to_vec())
     }
 
-    fn extract_announce_app_data(packet: &Packet) -> Option<Vec<u8>> {
+    /// A received announce's app data, and the link cost named beside its
+    /// network stamp, which is no part of the app data.
+    fn extract_announce_app_data(packet: &Packet) -> (Option<Vec<u8>>, Option<u16>) {
         let pubkey_len = crate::identity::KEYSIZE / 8;
         let name_hash_len = crate::identity::NAME_HASH_LENGTH / 8;
         let random_hash_len = 10usize;
@@ -1343,9 +1357,15 @@ impl Transport {
         let signature_len = crate::identity::SIGLENGTH / 8;
         let offset = pubkey_len + name_hash_len + random_hash_len + ratchet_len + signature_len;
         if packet.data.len() <= offset {
-            return None;
+            return (None, None);
         }
-        Some(packet.data[offset..].to_vec())
+        let (app_data, link_cost) = crate::network_stamps::split_announce_app_data(
+            packet.destination_hash.as_deref().unwrap_or_default(),
+            &packet.data[..pubkey_len],
+            &packet.data[pubkey_len..pubkey_len + name_hash_len],
+            &packet.data[offset..],
+        );
+        ((!app_data.is_empty()).then(|| app_data.to_vec()), link_cost)
     }
 
     fn extract_announce_ratchet(packet: &Packet) -> Option<Vec<u8>> {
@@ -1682,6 +1702,24 @@ impl Transport {
             .copied()
             .unwrap_or(0.0);
         now_ts - last >= period
+    }
+
+    /// A published destination's announces carry a network stamp from now on
+    /// (crate::network_stamps): announce it again on every interface that has
+    /// carried one without. A node that asks for stamps dropped that one.
+    pub fn announce_stamp_made(destination_hash: &[u8]) {
+        let mut guard = TRANSPORT.lock().unwrap();
+        let state = &mut *guard;
+        if !state.published_destinations.contains_key(destination_hash) {
+            return;
+        }
+        for ((hash, iface), sent_at) in state.announce_sent_at.iter_mut() {
+            if hash.as_slice() == destination_hash {
+                *sent_at = 0.0;
+                state.up_edge_pending_interfaces.insert(iface.clone());
+            }
+        }
+        state.published_last_checked = 0.0;
     }
 
     /// Return a snapshot of currently-published destinations, in publish
@@ -2415,6 +2453,9 @@ impl Transport {
             }
         }
         
+        // Since RNS 1.6: 16 bytes after the tag, the request's network stamp.
+        let extension: Option<RequestExtension> = data.get(48..).and_then(|bytes| bytes.try_into().ok());
+
         let is_from_local_client = Transport::from_local_client(packet);
 
         // RNS/Transport.py:1838-1840 — a path request without a tag is a
@@ -2468,15 +2509,16 @@ impl Transport {
             return;
         }
 
-        // Own destinations are answered from inside `path_request` (the
+        // Own destinations are answered from inside `take_path_request` (the
         // `local_dest_index` branch), reached through this same tagged,
         // deduplicated path as every other request.
-        Transport::path_request(
+        Transport::take_path_request(
             destination_hash.to_vec(),
             is_from_local_client,
             packet.receiving_interface.clone(),
             requesting_transport_instance.map(|b| b.to_vec()),
             Some(tag_bytes),
+            extension,
         );
     }
     
@@ -2495,6 +2537,18 @@ impl Transport {
         attached_interface: Option<String>,
         requestor_transport_id: Option<Vec<u8>>,
         tag: Option<Vec<u8>>,
+    ) {
+        Transport::take_path_request(destination_hash, is_from_local_client, attached_interface, requestor_transport_id, tag, None);
+    }
+
+    /// [`Transport::path_request`], with the network stamp that came with it.
+    fn take_path_request(
+        destination_hash: Vec<u8>,
+        is_from_local_client: bool,
+        attached_interface: Option<String>,
+        requestor_transport_id: Option<Vec<u8>>,
+        tag: Option<Vec<u8>>,
+        extension: Option<RequestExtension>,
     ) {
         let interface_str = attached_interface
             .as_ref()
@@ -2806,16 +2860,11 @@ impl Transport {
                 false,
                 false,
             );
-            let request_tag = Identity::get_random_hash();
+            // A stamp is made over the tag, so a stamped request keeps its own.
+            let request_tag = tag.filter(|_| extension.is_some()).unwrap_or_else(Identity::get_random_hash);
             for name in interface_list {
                 if Some(&name) != attached_interface.as_ref() {
-                    Transport::request_path(
-                        &destination_hash,
-                        Some(request_tag.clone()),
-                        Some(name),
-                        None,
-                        None,
-                    );
+                    Transport::send_path_request(&destination_hash, Some(request_tag.clone()), Some(name), RequestStamp::Received(extension));
                 }
             }
             return;
@@ -2871,7 +2920,7 @@ impl Transport {
                     // Use the tag extracted from this path request on the new
                     // path requests as well, to avoid potential loops
                     // (RNS/Transport.py path_request, `recursive=True`).
-                    Transport::request_path_recursive(&destination_hash, name, tag.clone());
+                    Transport::request_path_recursive(&destination_hash, name, tag.clone(), extension);
                 }
             }
             return;
@@ -2890,8 +2939,9 @@ impl Transport {
                 false,
                 false,
             );
+            let tag = tag.filter(|_| extension.is_some());
             for name in local_clients {
-                Transport::request_path(&destination_hash, None, Some(name), None, None);
+                Transport::send_path_request(&destination_hash, tag.clone(), Some(name), RequestStamp::Received(extension));
             }
             return;
         }
@@ -6015,12 +6065,8 @@ impl Transport {
                     Self::extract_announce_identity(&packet),
                 ) {
                     if let Ok(public_key) = announced_identity.get_public_key() {
-                        let app_data_for_remember = Self::extract_announce_app_data(&packet);
-                        let _ = Identity::remember_destination(
-                            destination_hash,
-                            &public_key,
-                            app_data_for_remember,
-                        );
+                        let (app_data, link_cost) = Self::extract_announce_app_data(&packet);
+                        let _ = Identity::remember_announce(destination_hash, &public_key, app_data, link_cost);
                         if let Some(ratchet) = Self::extract_announce_ratchet(&packet) {
                             let _ = Identity::remember_ratchet(destination_hash, &ratchet);
                         }
@@ -6049,7 +6095,7 @@ impl Transport {
                     if let Some(name_hash) = Self::extract_announce_name_hash(&packet) {
                         if name_hash == filter_hash {
                             if let Some(announced_identity) = Self::extract_announce_identity(&packet) {
-                                if let Some(app_data) = Self::extract_announce_app_data(&packet) {
+                                if let Some(app_data) = Self::extract_announce_app_data(&packet).0 {
                                     Some((handler, packet.destination_hash.clone().unwrap_or_default(), announced_identity, app_data))
                                 } else {
                                     None
@@ -6128,7 +6174,7 @@ impl Transport {
                     let is_path_response = packet.context == crate::packet::PATH_RESPONSE;
                     let callback_packet_hash = packet.packet_hash.clone();
                     let callback_handlers = state.announce_handlers.clone();
-                    let callback_app_data = Self::extract_announce_app_data(&packet).unwrap_or_default();
+                    let callback_app_data = Self::extract_announce_app_data(&packet).0.unwrap_or_default();
 
                     for handler in &callback_handlers {
                         if is_path_response && !handler.receive_path_responses {
@@ -7277,7 +7323,12 @@ impl Transport {
     /// rather than queued while that interface has announces waiting or is
     /// still inside its cap window — a node discovering paths for others must
     /// not be able to spend more of an interface than its own announces may.
-    fn request_path_recursive(destination_hash: &[u8], on_interface: String, tag: Option<Vec<u8>>) {
+    fn request_path_recursive(
+        destination_hash: &[u8],
+        on_interface: String,
+        tag: Option<Vec<u8>>,
+        extension: Option<RequestExtension>,
+    ) {
         {
             let mut state = TRANSPORT.lock().unwrap();
             let transport_enabled = state.transport_enabled;
@@ -7297,11 +7348,12 @@ impl Transport {
                     );
                     return;
                 }
-                // destination_hash + [transport identity hash] + tag
+                // destination_hash + [transport identity hash] + tag + [stamp]
                 let hash_len = crate::reticulum::TRUNCATED_HASHLENGTH / 8;
                 let data_len = destination_hash.len()
                     + if transport_enabled { hash_len } else { 0 }
-                    + tag.as_ref().map(|t| t.len()).unwrap_or(hash_len);
+                    + tag.as_ref().map(|t| t.len()).unwrap_or(hash_len)
+                    + extension.map_or(0, |e| e.len());
                 if let Some(bitrate) = iface.bitrate.filter(|b| *b > 0.0) {
                     let cap = if iface.announce_cap > 0.0 {
                         iface.announce_cap
@@ -7313,7 +7365,7 @@ impl Transport {
                 }
             }
         }
-        Transport::request_path(destination_hash, None, Some(on_interface), None, tag);
+        Transport::send_path_request(destination_hash, tag, Some(on_interface), RequestStamp::Received(extension));
     }
 
     pub fn request_path(
@@ -7322,6 +7374,16 @@ impl Transport {
         attached_interface: Option<String>,
         requestor_transport_id: Option<Vec<u8>>,
         tag: Option<Vec<u8>>,
+    ) {
+        let _ = requestor_transport_id;
+        Transport::send_path_request(destination_hash, request_tag.or(tag), attached_interface, RequestStamp::Make);
+    }
+
+    fn send_path_request(
+        destination_hash: &[u8],
+        request_tag: Option<Vec<u8>>,
+        attached_interface: Option<String>,
+        stamp: RequestStamp,
     ) {
         // Durable non-blocking implementation: callers (FFI bridges, the
         // LXMRouter, the iOS/Android main thread, Transport::jobs() itself)
@@ -7340,8 +7402,6 @@ impl Transport {
         //      use even when jobs() flushes many deferred path-requests in
         //      a single tick.
         let destination_hash_owned = destination_hash.to_vec();
-        let request_tag = request_tag.or(tag);
-        let _ = requestor_transport_id;
 
         // Record dedup timestamp synchronously, before queueing.
         if let Ok(mut state) = TRANSPORT.lock() {
@@ -7353,10 +7413,16 @@ impl Transport {
         let dest_for_job = destination_hash_owned;
         spawn_transport_task(move || {
             let request_tag = request_tag.unwrap_or_else(|| Identity::get_random_hash());
+            let extension = match stamp {
+                RequestStamp::Make => crate::network_stamps::path_request_extension(&dest_for_job, &request_tag),
+                RequestStamp::Received(extension) => extension,
+            };
             let path_request_data = {
                 let state = TRANSPORT.lock().unwrap();
                 let mut data = dest_for_job.clone();
-                if state.transport_enabled {
+                // RNS 1.6 finds a stamp only after 48 bytes, so a stamped
+                // request always names the instance that sends it.
+                if state.transport_enabled || extension.is_some() {
                     if let Some(identity) = &state.identity {
                         if let Some(hash) = identity.hash.as_ref() {
                             data.extend_from_slice(hash);
@@ -7364,6 +7430,7 @@ impl Transport {
                     }
                 }
                 data.extend_from_slice(&request_tag);
+                data.extend(extension.into_iter().flatten());
                 data
             };
 
@@ -10159,6 +10226,87 @@ pub(crate) mod tests {
         register(false);
         Transport::deregister_interface_stub(name); // removed while offline
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "removing an offline one is not");
+    }
+
+    /// An address's first announces go out before its network stamp is made,
+    /// and a node that asks for stamps drops them. Once the stamp is made, the
+    /// address is announced again wherever it was, and no other address is.
+    #[test]
+    fn an_address_is_announced_again_once_its_stamp_is_made() {
+        let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = ReceiptStateRestore::new();
+        let _ifaces_restore = InterfacesRestore::new();
+        {
+            let mut state = TRANSPORT.lock().unwrap();
+            state.identity = Some(Identity::new(true));
+            state.published_destinations.clear();
+            state.announce_sent_at.clear();
+            state.up_edge_pending_interfaces.clear();
+            state.last_mgmt_announce = now() + 60.0; // suppress mgmt sweep
+        }
+        let publish = |refresh: Option<Duration>| {
+            let destination = Destination::new_inbound(
+                Some(Identity::new(true)),
+                DestinationType::Single,
+                "stamp_test".to_string(),
+                vec!["again".to_string()],
+            )
+            .expect("inbound destination");
+            let hash = destination.hash.clone();
+            Transport::register_destination(destination);
+            Transport::publish_destination(hash.clone(), refresh, None);
+            hash
+        };
+        let (refreshed, only_up_edges) = (publish(Some(Duration::from_secs(1800))), publish(None));
+
+        let names = ["test-again-a", "test-again-b"];
+        let captured: Vec<Arc<Mutex<Vec<Vec<u8>>>>> = names
+            .iter()
+            .map(|name| {
+                let captured = Arc::new(Mutex::new(Vec::new()));
+                install_sync_outbound_handler(name, captured.clone());
+                let mut stub_config = InterfaceStubConfig::default();
+                stub_config.name = name.to_string();
+                stub_config.online = Some(false);
+                stub_config.out = true;
+                stub_config.mode = InterfaceStub::MODE_FULL;
+                Transport::register_interface_stub_config(stub_config);
+                Transport::set_interface_online(name, true);
+                captured
+            })
+            .collect();
+        // How often each address went out on each interface, once nothing is
+        // due any more. One announce leaves per sweep, so as many sweeps as
+        // there are pairs drain them.
+        let sent = || {
+            for _ in 0..5 {
+                {
+                    let mut state = TRANSPORT.lock().unwrap();
+                    state.published_last_announced_at = 0.0; // pacing is not under test
+                    state.interfaces.iter_mut().for_each(|i| i.own_announce_allowed_at = 0.0);
+                }
+                Transport::jobs();
+            }
+            [&refreshed, &only_up_edges].map(|hash| {
+                captured.iter().map(|c| c.lock().unwrap().iter().filter(|raw| raw[2..18] == hash[..]).count()).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(sent(), [[1, 1], [1, 1]]);
+        assert_eq!(sent(), [[1, 1], [1, 1]], "held for the rest of the period");
+
+        Transport::announce_stamp_made(&refreshed);
+        assert_eq!(sent(), [[2, 2], [1, 1]]);
+        Transport::announce_stamp_made(&only_up_edges);
+        assert_eq!(sent(), [[2, 2], [2, 2]]);
+        Transport::announce_stamp_made(&Identity::get_random_hash());
+        assert_eq!(sent(), [[2, 2], [2, 2]], "an address that is not published is not announced");
+
+        for name in names {
+            uninstall_sync_outbound_handler(name);
+            Transport::deregister_interface_stub(name);
+        }
+        Transport::unpublish_destination(&refreshed);
+        Transport::unpublish_destination(&only_up_edges);
     }
 
     /// Each up-edge is counted (`interface_up_edges`) once, after the
@@ -13281,6 +13429,72 @@ pub(crate) mod tests {
             );
         }
 
+        /// The network stamp of a request is made over its tag, so both go
+        /// on as they came (RNS 1.6.2 path_request_handler), and the instance
+        /// named is the one that passes it on.
+        #[test]
+        fn a_stamped_request_is_passed_on_with_its_tag_and_stamp() {
+            let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let fixture = Fixture::new(InterfaceStub::MODE_GATEWAY);
+            let own = Identity::new(true);
+            TRANSPORT.lock().unwrap().identity = Some(own.clone());
+            let (unknown, tag, extension) = (Identity::get_random_hash(), Identity::get_random_hash(), [0xC1u8; 16]);
+            let data = [&unknown[..], &[7; 16], &tag, &extension].concat();
+            let mut packet = Packet::new(
+                None, data.clone(), DATA, crate::packet::NONE, BROADCAST, crate::packet::HEADER_1, None, None, false, 0,
+            );
+            packet.receiving_interface = Some(REQ_IFACE.to_string());
+
+            Transport::path_request_handler(&data, &packet);
+
+            let expected = [&unknown[..], own.hash.as_ref().unwrap(), &tag, &extension].concat();
+            let emitted = fixture.drain();
+            assert_eq!(emitted.len(), 1);
+            assert!(emitted[0].ends_with(&expected), "{:02x?}", emitted[0]);
+
+            // From a program on this machine: the other branch.
+            let (unknown, tag) = (Identity::get_random_hash(), Identity::get_random_hash());
+            Transport::take_path_request(
+                unknown.clone(), true, Some(REQ_IFACE.to_string()), None, Some(tag.clone()), Some(extension),
+            );
+            let expected = [&unknown[..], own.hash.as_ref().unwrap(), &tag, &extension].concat();
+            let emitted = fixture.drain();
+            assert!(emitted.last().unwrap().ends_with(&expected), "{:02x?}", emitted.last());
+        }
+
+        /// A phone's own request: 32 bytes as ever, and once the host has
+        /// stamps made, the 64 bytes RNS 1.6.2 reads a stamp from.
+        #[test]
+        fn our_own_request_is_stamped_once_the_host_says_so() {
+            let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let fixture = Fixture::new(InterfaceStub::MODE_FULL);
+            let own = Identity::new(true);
+            {
+                let mut state = TRANSPORT.lock().unwrap();
+                state.transport_enabled = false;
+                state.identity = Some(own.clone());
+            }
+            const HEADER: usize = 2 + 16 + 1;
+            let request = || {
+                let wanted = Identity::get_random_hash();
+                Transport::request_path(&wanted, None, Some(OTHER_IFACE.to_string()), None, None);
+                let raw = fixture.drain().pop().expect("the request goes out");
+                (wanted, raw[HEADER..].to_vec())
+            };
+
+            let (wanted, unstamped) = request();
+            assert_eq!((unstamped.len(), &unstamped[..16]), (32, &wanted[..]));
+
+            let _stamping = crate::network_stamps::tests::StampingFor::kept_announces();
+            let (wanted, stamped) = request();
+            assert_eq!(stamped.len(), 64);
+            assert_eq!(stamped[..16], wanted[..]);
+            assert_eq!(&stamped[16..32], own.hash.as_ref().unwrap().as_slice());
+            assert_eq!(stamped[48..50], [0xC1, 0]);
+            let material = [&wanted[..], &stamped[32..48]].concat();
+            assert!(crate::network_stamps::is_worth(&material, &stamped[50..], crate::network_stamps::PATH_REQUEST_VALUE));
+        }
+
         /// RNS 1.5.2 path_request asks only online interfaces
         /// (`if not interface.online: continue`). Each request made on an
         /// offline one failed in Packet::send: on the gateway, 2026-11-10,
@@ -13663,6 +13877,43 @@ pub(crate) mod tests {
             };
             assert!(known, "and its path is learned");
             TRANSPORT.lock().unwrap().path_table.remove(&dest_hash);
+        }
+
+        /// An announce of RNS 1.6 ends in its network stamp and the link cost
+        /// it asks. Neither is app data, to the host or in what is remembered.
+        #[test]
+        fn a_stamped_announce_gives_its_app_data_without_the_stamp() {
+            use crate::network_stamps::tests::{bytes, STOCK_ADDRESS, STOCK_ANNOUNCE, STOCK_APP_DATA};
+            let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let _state = fresh_state();
+            let (address, data, app_data) = (bytes(STOCK_ADDRESS), bytes(STOCK_ANNOUNCE), bytes(STOCK_APP_DATA));
+            Identity::remember_announce(&address, &data[..64], Some(b"earlier".to_vec()), None).unwrap();
+            let (told, hears) = std::sync::mpsc::channel();
+            let told = Mutex::new(told);
+            const ASPECT: &str = "vectors.stamp.named";
+            Transport::register_announce_handler(AnnounceHandler {
+                aspect_filter: Some(ASPECT.to_string()),
+                receive_path_responses: true,
+                callback: Arc::new(move |_, _, app_data, _, _| {
+                    told.lock().unwrap().send(app_data.to_vec()).unwrap();
+                }),
+            });
+            let flags = (crate::packet::HEADER_1 << 6)
+                | (crate::packet::FLAG_SET << 5)
+                | (BROADCAST << 4)
+                | ((DestinationType::Single as u8) << 2)
+                | ANNOUNCE;
+
+            assert!(deliver([&[flags, 0][..], &address, &[crate::packet::NONE], &data].concat()));
+
+            assert_eq!(hears.recv_timeout(Duration::from_secs(5)), Ok(app_data.clone()));
+            Transport::deregister_announce_handler(ASPECT);
+            assert_eq!(Identity::recall_app_data(&address), Some(app_data.clone()));
+            assert_eq!(Identity::recall_link_cost(&address), Some(3200));
+            // A host that remembers the address again knows no link cost.
+            Identity::remember_destination(&address, &data[..64], Some(app_data)).unwrap();
+            assert_eq!(Identity::recall_link_cost(&address), Some(3200), "what the announce named is kept");
+            TRANSPORT.lock().unwrap().path_table.remove(&address);
         }
 
         #[test]
