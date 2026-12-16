@@ -197,8 +197,6 @@ pub const IDX_AT_RCVD_IF: usize = 3;
 pub const IDX_AT_HOPS: usize = 4;
 pub const IDX_AT_PACKET: usize = 5;
 pub const IDX_AT_LCL_RBRD: usize = 6;
-pub const IDX_AT_BLCK_RBRD: usize = 7;
-pub const IDX_AT_ATTCHD_IF: usize = 8;
 
 pub const IDX_LT_TIMESTAMP: usize = 0;
 pub const IDX_LT_NH_TRID: usize = 1;
@@ -549,7 +547,10 @@ pub struct TransportState {
     pub path_table: HashMap<Vec<u8>, VecDeque<PathEntry>>,
     pub reverse_table: HashMap<Vec<u8>, Vec<ReverseEntryValue>>,
     pub link_table: HashMap<Vec<u8>, Vec<LinkEntryValue>>,
-    pub held_announces: HashMap<Vec<u8>, Vec<AnnounceEntryValue>>,
+    /// Answers to path requests, by the asker's interface and the announce's
+    /// packet hash. RNS has them in the announce table, where an answer takes
+    /// the place of the same address's waiting announce.
+    pub path_answers: HashMap<(Option<String>, Vec<u8>), PathAnswer>,
     pub announce_handlers: Vec<AnnounceHandler>,
     pub tunnels: HashMap<Vec<u8>, Vec<TunnelEntryValue>>,
     pub announce_rate_table: HashMap<Vec<u8>, AnnounceRateEntry>,
@@ -717,8 +718,14 @@ pub enum AnnounceEntryValue {
     Hops(u8),
     Packet(Packet),
     LocalRebroadcasts(u8),
-    BlockRebroadcasts(bool),
-    AttachedInterface(Option<String>),
+}
+
+/// The announce that answers a path request, on its way out from `send_at`.
+#[derive(Clone, Debug)]
+pub struct PathAnswer {
+    pub send_at: f64,
+    pub hops: u8,
+    pub packet: Packet,
 }
 
 /// A single learned path to a destination. Replaces the old sparse-vector
@@ -825,7 +832,8 @@ pub struct AnnounceRateEntry {
 pub struct DiscoveryPathRequest {
     pub destination_hash: Vec<u8>,
     pub timeout: f64,
-    pub requesting_interface: Option<String>,
+    /// Everyone who asked while the search goes on.
+    pub requesting_interfaces: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2944,11 +2952,7 @@ impl Transport {
             packet.receiving_interface = received_from_intf;
 
             let now_ts = now();
-            let retries = PATHFINDER_R;
-            let local_rebroadcasts = 0u8;
-            let block_rebroadcasts = true;
-
-            let retransmit_timeout = if is_from_local_client {
+            let send_at = if is_from_local_client {
                 now_ts
             } else {
                 let state = TRANSPORT.lock().unwrap();
@@ -2987,25 +2991,11 @@ impl Transport {
             };
 
             let mut state = TRANSPORT.lock().unwrap();
-            if let Some(ref dest_hash) = packet.destination_hash {
-                if let Some(held_entry) = state.announce_table.get(dest_hash).cloned() {
-                    state.held_announces.insert(dest_hash.clone(), held_entry);
-                }
-            }
-
-            let announce_entry = vec![
-                AnnounceEntryValue::Timestamp(now_ts),
-                AnnounceEntryValue::RetransmitTimeout(retransmit_timeout),
-                AnnounceEntryValue::Retries(retries),
-                AnnounceEntryValue::ReceivedFrom(next_hop),
-                AnnounceEntryValue::Hops(announce_hops),
-                AnnounceEntryValue::Packet(packet.clone()),
-                AnnounceEntryValue::LocalRebroadcasts(local_rebroadcasts),
-                AnnounceEntryValue::BlockRebroadcasts(block_rebroadcasts),
-                AnnounceEntryValue::AttachedInterface(attached_interface.clone()),
-            ];
-
-            state.announce_table.insert(destination_hash.clone(), announce_entry);
+            // Asked again before the answer went out, this node sends it once.
+            state
+                .path_answers
+                .entry((attached_interface.clone(), packet_hash))
+                .or_insert_with(|| PathAnswer { send_at, hops: announce_hops, packet: packet.clone() });
 
             // Dispatch the PATH_RESPONSE to the requesting local client
             // with pacing to avoid triggering the Python-side
@@ -3095,7 +3085,8 @@ impl Transport {
         }
 
         if should_search_for_unknown {
-            if state.discovery_path_requests.contains_key(&destination_hash) {
+            if let Some(search) = state.discovery_path_requests.get_mut(&destination_hash) {
+                search.requesting_interfaces.extend(attached_interface.filter(|asker| !search.requesting_interfaces.contains(asker)));
                 log(
                     &format!(
                         "There is already a waiting path request for {} on behalf of path request{}",
@@ -3122,7 +3113,7 @@ impl Transport {
             let entry = DiscoveryPathRequest {
                 destination_hash: destination_hash.clone(),
                 timeout: now() + PATH_REQUEST_TIMEOUT,
-                requesting_interface: attached_interface.clone(),
+                requesting_interfaces: attached_interface.iter().cloned().collect(),
             };
             state.discovery_path_requests.insert(destination_hash.clone(), entry);
             // RNS 1.5.2 path_request: `if not interface.online: continue`.
@@ -3614,6 +3605,53 @@ impl Transport {
         if now() > state.announces_last_checked + state.announces_check_interval {
             let mut completed_announces: Vec<Vec<u8>> = Vec::new();
             let identity_hash = state.identity.as_ref().and_then(|i| i.hash.as_ref().cloned());
+            // An announce as this node passes it on: in a HEADER_2 frame with
+            // its own identity. pack() requires a Destination, which we don't
+            // have for relayed announces.
+            let relayed = |packet: &Packet, hops: u8, context: u8, attached_interface: Option<String>| {
+                let dest_type_bits: u8 = match packet.destination_type {
+                    Some(crate::destination::DestinationType::Single) => 0x00,
+                    Some(crate::destination::DestinationType::Group) => 0x01,
+                    Some(crate::destination::DestinationType::Plain) => 0x02,
+                    Some(crate::destination::DestinationType::Link) => 0x03,
+                    None => 0x00,
+                };
+                let flags: u8 = (crate::packet::HEADER_2 << 6)
+                    | ((packet.context_flag & 0x01) << 5)
+                    | (MODE_TRANSPORT << 4)
+                    | (dest_type_bits << 2)
+                    | ANNOUNCE;
+                let mut raw = Vec::with_capacity(2 + 16 + 16 + 1 + packet.data.len());
+                raw.push(flags);
+                raw.push(hops);
+                raw.extend_from_slice(identity_hash.as_deref().unwrap_or_default());
+                raw.extend_from_slice(packet.destination_hash.as_deref().unwrap_or_default());
+                raw.push(context);
+                raw.extend_from_slice(&packet.data);
+
+                let mut relayed = Packet::new(
+                    None,
+                    Vec::new(),
+                    ANNOUNCE,
+                    context,
+                    MODE_TRANSPORT,
+                    crate::packet::HEADER_2,
+                    identity_hash.clone(),
+                    attached_interface,
+                    false,
+                    packet.context_flag,
+                );
+                relayed.raw = raw;
+                relayed.hops = hops;
+                relayed.packed = true;
+                // Preserve receiving_interface from the original announce so
+                // outbound() won't echo the retransmit back to the source.
+                // Matches Python Transport.py line ~1803:
+                //   if packet.receiving_interface != local_interface:
+                relayed.receiving_interface = packet.receiving_interface.clone();
+                relayed.update_hash();
+                relayed
+            };
             for (destination_hash, announce_entry) in state.announce_table.iter_mut() {
                 let retries = match announce_entry.get(IDX_AT_RETRIES) {
                     Some(AnnounceEntryValue::Retries(r)) => *r,
@@ -3633,74 +3671,10 @@ impl Transport {
                 } else if retries > PATHFINDER_R {
                     completed_announces.push(destination_hash.clone());
                 } else if now() > retransmit_timeout {
-                    let mut packet = None;
-                    if let Some(AnnounceEntryValue::Packet(p)) = announce_entry.get(IDX_AT_PACKET) {
-                        packet = Some(p.clone());
-                    }
-
-                    if let Some(packet) = packet {
-                        let block_rebroadcasts = match announce_entry.get(IDX_AT_BLCK_RBRD) {
-                            Some(AnnounceEntryValue::BlockRebroadcasts(b)) => *b,
-                            _ => false,
-                        };
-                        let attached_interface = match announce_entry.get(IDX_AT_ATTCHD_IF) {
-                            Some(AnnounceEntryValue::AttachedInterface(name)) => name.clone(),
-                            _ => None,
-                        };
-                        let hops = match announce_entry.get(IDX_AT_HOPS) {
-                            Some(AnnounceEntryValue::Hops(h)) => *h,
-                            _ => 0,
-                        };
-
-                        let announce_context = if block_rebroadcasts { crate::packet::PATH_RESPONSE } else { crate::packet::NONE };
-
-                        // Build raw HEADER_2 announce packet manually.
-                        // pack() requires a Destination which we don't have for relayed announces.
-                        let dest_type_bits: u8 = match packet.destination_type {
-                            Some(crate::destination::DestinationType::Single) => 0x00,
-                            Some(crate::destination::DestinationType::Group) => 0x01,
-                            Some(crate::destination::DestinationType::Plain) => 0x02,
-                            Some(crate::destination::DestinationType::Link) => 0x03,
-                            None => 0x00,
-                        };
-                        let flags: u8 = (crate::packet::HEADER_2 << 6)
-                            | ((packet.context_flag & 0x01) << 5)
-                            | (MODE_TRANSPORT << 4)
-                            | (dest_type_bits << 2)
-                            | ANNOUNCE;
-                        let transport_id_bytes = identity_hash.clone().unwrap_or_default();
-                        let dest_hash_bytes = packet.destination_hash.clone().unwrap_or_else(|| destination_hash.clone());
-
-                        let mut raw = Vec::with_capacity(2 + 16 + 16 + 1 + packet.data.len());
-                        raw.push(flags);
-                        raw.push(hops);
-                        raw.extend_from_slice(&transport_id_bytes);
-                        raw.extend_from_slice(&dest_hash_bytes);
-                        raw.push(announce_context);
-                        raw.extend_from_slice(&packet.data);
-
-                        let mut new_packet = Packet::new(
-                            None,
-                            Vec::new(),
-                            ANNOUNCE,
-                            announce_context,
-                            MODE_TRANSPORT,
-                            crate::packet::HEADER_2,
-                            identity_hash.clone(),
-                            attached_interface,
-                            false,
-                            packet.context_flag,
-                        );
-                        new_packet.raw = raw;
-                        new_packet.hops = hops;
-                        new_packet.packed = true;
-                        // Preserve receiving_interface from the original announce so
-                        // outbound() won't echo the retransmit back to the source.
-                        // Matches Python Transport.py line ~1803:
-                        //   if packet.receiving_interface != local_interface:
-                        new_packet.receiving_interface = packet.receiving_interface.clone();
-                        new_packet.update_hash();
-                        outgoing.push(new_packet);
+                    if let (Some(AnnounceEntryValue::Packet(packet)), Some(AnnounceEntryValue::Hops(hops))) =
+                        (announce_entry.get(IDX_AT_PACKET), announce_entry.get(IDX_AT_HOPS))
+                    {
+                        outgoing.push(relayed(packet, *hops, crate::packet::NONE, None));
                     }
 
                     if let Some(AnnounceEntryValue::RetransmitTimeout(r)) = announce_entry.get_mut(IDX_AT_RTRNS_TMO) {
@@ -3715,6 +3689,13 @@ impl Transport {
             for destination_hash in completed_announces {
                 state.announce_table.remove(&destination_hash);
             }
+            state.path_answers.retain(|(asker, _), answer| {
+                let due = now() > answer.send_at;
+                if due {
+                    outgoing.push(relayed(&answer.packet, answer.hops, crate::packet::PATH_RESPONSE, asker.clone()));
+                }
+                !due
+            });
 
             state.announces_last_checked = now();
         }
@@ -6670,7 +6651,7 @@ impl Transport {
                         // ── Discovery path request answer (unchanged) ──────────────────
                         if state.transport_enabled {
                             if let Some(discovery_entry) = state.discovery_path_requests.remove(destination_hash.as_slice()) {
-                                if let Some(ref requesting_iface) = discovery_entry.requesting_interface {
+                                for requesting_iface in discovery_entry.requesting_interfaces {
                                     crate::log(&format!(
                                         "Got matching announce, answering waiting discovery path request for {} on {}",
                                         crate::hexrep(destination_hash, true), requesting_iface
@@ -6699,7 +6680,7 @@ impl Transport {
                                     raw.extend_from_slice(&dest_hash_bytes);
                                     raw.push(crate::packet::PATH_RESPONSE);
                                     raw.extend_from_slice(&packet.data);
-                                    deferred_outbound.push((requesting_iface.clone(), raw));
+                                    deferred_outbound.push((requesting_iface, raw));
                                 }
                             }
                         }
@@ -6745,7 +6726,6 @@ impl Transport {
                             if let Some(seen) = state.path_random_blobs.get_mut(destination_hash.as_slice()) {
                                 seen.rebroadcast_at = now();
                             }
-                            let block_rebroadcasts = false;
                             let (initial_timeout, initial_retries) = if announce_from_local_client {
                                 (now(), PATHFINDER_R)
                             } else {
@@ -6759,8 +6739,6 @@ impl Transport {
                                 AnnounceEntryValue::Hops(packet.hops),
                                 AnnounceEntryValue::Packet(packet.clone()),
                                 AnnounceEntryValue::LocalRebroadcasts(0),
-                                AnnounceEntryValue::BlockRebroadcasts(block_rebroadcasts),
-                                AnnounceEntryValue::AttachedInterface(None),
                             ];
                             state.announce_table.insert(destination_hash.clone(), announce_entry);
                         }
@@ -13371,6 +13349,9 @@ pub(crate) mod tests {
                     *t = 0.0;
                 }
             }
+            for answer in state.path_answers.values_mut() {
+                answer.send_at = 0.0;
+            }
         }
         Transport::jobs();
     }
@@ -13945,6 +13926,76 @@ pub(crate) mod tests {
             );
             assert_eq!(received_from, RELAY_A.to_vec(), "the entry is still the first copy's");
             assert_eq!(queued_blob, blob.to_vec());
+        }
+
+        const ASKERS: [&str; 2] = ["test-emission-asker-1", "test-emission-asker-2"];
+
+        /// Two access-point interfaces, which get no announce but the answer
+        /// to a path request, and what goes out on them.
+        fn askers() -> [Arc<Mutex<Vec<Vec<u8>>>>; 2] {
+            ASKERS.map(|iface| {
+                register_test_iface(iface, true, None);
+                TRANSPORT.lock().unwrap().interfaces.last_mut().expect("just registered").mode = InterfaceStub::MODE_ACCESS_POINT;
+                let sent = Arc::new(Mutex::new(Vec::new()));
+                install_sync_outbound_handler(iface, sent.clone());
+                sent
+            })
+        }
+
+        /// A path request for the fixture's destination from both.
+        fn both_ask(fx: &EmissionFixture) {
+            for iface in ASKERS {
+                let request = [&fx.dest()[..], &RELAY_B, &Identity::get_random_hash()].concat();
+                let mut packet = Packet::new(None, request.clone(), DATA, crate::packet::NONE, BROADCAST,
+                    crate::packet::HEADER_1, None, None, false, 0);
+                packet.receiving_interface = Some(iface.to_string());
+                Transport::path_request_handler(&request, &packet);
+            }
+        }
+
+        /// The contexts of the announces that went out.
+        fn contexts(sent: &Arc<Mutex<Vec<Vec<u8>>>>) -> Vec<u8> {
+            sent.lock().unwrap().iter().filter(|raw| raw[0] & 0b11 == ANNOUNCE).map(|raw| raw[34]).collect()
+        }
+
+        /// The address is asked for while its announce waits to be passed on,
+        /// and a neighbour's copy comes in before the answers are out.
+        #[test]
+        fn an_announce_and_the_answers_about_it_all_go_out() {
+            let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let fx = EmissionFixture::new();
+            let sent = askers();
+            let passed_on = Arc::new(Mutex::new(Vec::new()));
+            install_sync_outbound_handler(ROUTE_B, passed_on.clone());
+
+            let data = fx.emission(0x11, now() as u64);
+            fx.deliver(&data, ROUTE_A, RELAY_A, 2);
+            both_ask(&fx);
+            fx.deliver(&data, ROUTE_B, RELAY_B, 3);
+            run_announce_rebroadcast_pass();
+            run_announce_rebroadcast_pass();
+
+            for iface in [ASKERS[0], ASKERS[1], ROUTE_B] {
+                uninstall_sync_outbound_handler(iface);
+            }
+            assert_eq!(sent.each_ref().map(contexts), [[crate::packet::PATH_RESPONSE], [crate::packet::PATH_RESPONSE]]);
+            assert_eq!(contexts(&passed_on), [crate::packet::NONE; 2], "once, and again after PATHFINDER_G");
+        }
+
+        #[test]
+        fn a_search_answers_everyone_who_asked_meanwhile() {
+            let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let fx = EmissionFixture::new();
+            let sent = askers();
+
+            both_ask(&fx);
+            both_ask(&fx);
+            fx.deliver(&fx.emission(0x11, now() as u64), ROUTE_A, RELAY_A, 2);
+
+            for iface in ASKERS {
+                uninstall_sync_outbound_handler(iface);
+            }
+            assert_eq!(sent.each_ref().map(contexts), [[crate::packet::PATH_RESPONSE], [crate::packet::PATH_RESPONSE]]);
         }
 
         #[test]
@@ -14584,16 +14635,12 @@ pub(crate) mod tests {
                     crate::packet::HEADER_1, None, None, false, 0);
                 packet.receiving_interface = Some(ASKER.to_string());
                 Transport::path_request_handler(&request, &packet);
-                let entry = TRANSPORT.lock().unwrap().announce_table.remove(&address).expect("an answer");
-                match entry.get(IDX_AT_PACKET) {
-                    Some(AnnounceEntryValue::Packet(answer)) => {
-                        assert_eq!(answer.receiving_interface.as_deref(), Some(ROUTE), "else it would not go out to the asker");
-                        crate::network_stamps::ends_in_stamp(&answer.raw)
-                    }
-                    other => panic!("packet slot holds {:?}", other),
-                }
+                let answers = std::mem::take(&mut TRANSPORT.lock().unwrap().path_answers);
+                let answer = answers.into_values().next().expect("an answer").packet;
+                assert_eq!(answer.receiving_interface.as_deref(), Some(ROUTE), "else it would not go out to the asker");
+                crate::network_stamps::ends_in_stamp(&answer.raw)
             };
-            TRANSPORT.lock().unwrap().announce_table.remove(&address);
+            TRANSPORT.lock().unwrap().path_answers.clear();
             assert!(answered_with_stamp(&[&[0xC1, 0x00][..], &[8; 14]].concat()));
             assert!(!answered_with_stamp(&[&[0xC1, 0xFF][..], &[0; 14]].concat()));
             assert!(!answered_with_stamp(&[]));
