@@ -3199,6 +3199,7 @@ impl Link {
         // the periodic cull (~900s). Prevents stale link_table buildup on
         // lossy links where connections drop frequently.
         crate::transport::Transport::remove_link_entry(&self.link_id);
+        crate::transport::Transport::forget_closed_link(&self.link_id);
         self.link_closed();
     }
 
@@ -3217,6 +3218,7 @@ impl Link {
         self.teardown_reason = if self.initiator { REASON_DESTINATION_CLOSED } else { REASON_INITIATOR_CLOSED };
         unregister_runtime_link(&self.link_id);
         crate::transport::Transport::remove_link_entry(&self.link_id);
+        crate::transport::Transport::forget_closed_link(&self.link_id);
         self.link_closed();
     }
     
@@ -6849,6 +6851,41 @@ mod tests {
                 "resource {} was cancelled by the link closing; it cannot have completed",
                 crate::hexrep(hash, false));
         }
+    }
+
+    /// RNS/Transport.py jobs() drops a closed link from `active_links` and
+    /// `pending_links`. Transport keeps a copy of each link here, and the
+    /// copy shares the link's lists of transfers, so a copy that outlives
+    /// the close also keeps every transfer the close cut short.
+    #[test]
+    fn a_closed_link_leaves_no_copy_or_transfer_in_transport() {
+        let mut link = resource_test_link(151);
+        crate::transport::Transport::register_link(link.clone());
+        let in_transport = |link_id: &[u8]| {
+            let state = crate::transport::TRANSPORT.lock().unwrap();
+            state.pending_links.iter().chain(state.active_links.iter()).any(|l| l.link_id == link_id)
+        };
+        assert!(in_transport(&link.link_id), "Transport holds a registered link");
+
+        let context = link.resource_link_context();
+        let mut resource = Resource::new_internal(
+            None, link.self_handle.clone().unwrap(), None, false,
+            crate::resource::AutoCompressOption::Disabled,
+            None, None, Some(0.0), 0, None, None, false, 0, Some(&context),
+        ).expect("in-flight resource");
+        resource.hash = vec![0xC3; 32];
+        resource.status = crate::resource::ResourceStatus::Transferring;
+        resource.initiator = true;
+        let resource = Arc::new(Mutex::new(resource));
+        let watched = Arc::downgrade(&resource);
+        link.outgoing_resources.lock().unwrap().push(resource);
+
+        link.teardown();
+        assert!(!in_transport(&link.link_id), "a closed link must leave Transport");
+
+        drop(link);
+        assert!(wait_until(5, || watched.upgrade().is_none()),
+            "a transfer the close cut short must be freed with the link");
     }
 
     /// A live link actor with a session key, in `status`, fresh enough that
