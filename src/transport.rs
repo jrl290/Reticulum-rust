@@ -5674,6 +5674,26 @@ impl Transport {
         state.link_table.remove(link_id);
     }
 
+    /// Called on link teardown: the link's copy leaves `pending_links` and
+    /// `active_links`. In RNS/Transport.py those lists hold the Link object
+    /// itself, and `jobs()` drops it once its status is CLOSED. Here they
+    /// hold the copy `register_link` was given, whose status stays what it
+    /// was at registration, so `jobs()` never drops it. The copy shares the
+    /// link's `outgoing_resources` and `incoming_resources`, so it would also
+    /// keep every transfer still under way when the link closed, with all
+    /// its part packets.
+    ///
+    /// The copy is dropped here rather than marked CLOSED for `jobs()`.
+    /// Nothing calls `activate_link`, so an initiator's copy stays in
+    /// `pending_links` after the link comes up, and `jobs()` would take
+    /// every closed initiator link for one that never came up and expire
+    /// the path to its destination.
+    pub fn forget_closed_link(link_id: &[u8]) {
+        let mut state = TRANSPORT.lock().unwrap();
+        state.pending_links.retain(|link| link.link_id != link_id);
+        state.active_links.retain(|link| link.link_id != link_id);
+    }
+
     pub fn register_link(link: crate::link::Link) {
         let mut state = TRANSPORT.lock().unwrap();
         if link.initiator {
