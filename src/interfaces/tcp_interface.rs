@@ -183,6 +183,22 @@ impl TcpClientInterface {
         (Self::RECONNECT_WAIT_BASE << shift).min(Self::RECONNECT_WAIT_MAX)
     }
 
+    /// Seconds to wait before attempt number `attempts` (0-based) at a new
+    /// connection. `lasted`: there was one, and it lived for
+    /// SHORT_LIVED_CONNECTION_SECS or longer. That it ended is no sign that
+    /// the peer turns us away, so the first attempt goes at once, and the
+    /// waits above come before the later ones. RNS/Interfaces/TCPInterface.py
+    /// sleeps 5 s before the first one too. On a phone those were 5 s without
+    /// any connection each time the app came back after a longer break, and
+    /// messages sent in them failed (PARITY-AUDIT-1.5.2.md B23).
+    pub fn reconnect_delay_secs(attempts: u32, lasted: bool) -> u64 {
+        match (lasted, attempts) {
+            (true, 0) => 0,
+            (true, n) => Self::reconnect_wait_secs(n - 1),
+            (false, n) => Self::reconnect_wait_secs(n),
+        }
+    }
+
     /// How many consecutive short-lived connections to carry into the next
     /// reconnect episode: one more if this connection was short-lived, zero
     /// if it lasted.
@@ -1055,6 +1071,8 @@ impl TcpClientInterface {
             // SHORT_LIVED_CONNECTION_SECS; seeds the next backoff.
             let mut short_lived_streak: u32 = 0;
             'running: loop {
+                // Whether this round had a connection, and it lasted.
+                let mut lasted = false;
                 // ── Clone current socket and read static config ───────────────
                 let socket_result: Option<(TcpStream, Option<String>, bool, usize, usize, bool, Arc<AtomicBool>)> = {
                     let iface = interface.lock().unwrap();
@@ -1390,6 +1408,7 @@ impl TcpClientInterface {
                 {
                     let lifetime = connected_at.elapsed().as_secs_f64();
                     short_lived_streak = Self::next_short_lived_streak(short_lived_streak, lifetime);
+                    lasted = short_lived_streak == 0;
                     if short_lived_streak > 0 {
                         crate::log(
                             &format!(
@@ -1433,9 +1452,10 @@ impl TcpClientInterface {
                 let mut attempts = short_lived_streak;
                 let mut seen = nudge_generation();
                 let reconnected = 'reconnect: loop {
-                    // Exponential backoff: base * 2^attempts, capped at RECONNECT_WAIT_MAX.
-                    // attempts==0 on the first iteration → 5 s; 10 s; 20 s; 40 s … 300 s.
-                    let wait_secs = Self::reconnect_wait_secs(attempts);
+                    // Exponential backoff, capped at RECONNECT_WAIT_MAX: 5 s;
+                    // 10 s; 20 s; 40 s … 300 s. After a connection that had
+                    // lasted the first attempt goes at once, before the 5 s.
+                    let wait_secs = Self::reconnect_delay_secs(attempts, lasted);
                     // Wait up to `wait_secs`, but not once the platform has
                     // said the network is back — including during the last
                     // attempt (see RECONNECT_NUDGE).
@@ -2018,6 +2038,9 @@ mod tests {
         assert_eq!(T::reconnect_wait_secs(3), 40);
         assert_eq!(T::reconnect_wait_secs(6), 300);
         assert_eq!(T::reconnect_wait_secs(40), 300, "capped");
+        let first = |lasted| (0..9).map(|n| T::reconnect_delay_secs(n, lasted)).collect::<Vec<_>>();
+        assert_eq!(first(false), [5, 10, 20, 40, 80, 160, 300, 300, 300]);
+        assert_eq!(first(true), [0, 5, 10, 20, 40, 80, 160, 300, 300], "one attempt at once, then the same waits");
         let mut streak = 0;
         for _ in 0..7 {
             streak = T::next_short_lived_streak(streak, 0.2);
@@ -2025,6 +2048,43 @@ mod tests {
         assert_eq!(streak, 7);
         assert_eq!(T::reconnect_wait_secs(streak), 300, "seven immediate resets → five-minute wait");
         assert_eq!(T::next_short_lived_streak(streak, 3600.0), 0, "a connection that lasted resets the streak");
+    }
+
+    /// The iPad app, 2026-12-17: it closes a connection on which nothing came
+    /// in for 180 s, which is every time its user opens it again after a
+    /// longer break, and dialled again 5 s later. Of five messages sent in the
+    /// first 3 s, two failed. The peer had done nothing against us, so the
+    /// first attempt has no reason to wait.
+    #[test]
+    fn a_connection_that_lasted_is_replaced_at_once() {
+        let (iface, server) = make_connected_pair();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        {
+            let mut iface = iface.lock().unwrap();
+            iface.target_ip = "127.0.0.1".to_string();
+            iface.target_port = listener.local_addr().unwrap().port();
+        }
+        let dialled_within = |within: Duration| {
+            let deadline = Instant::now() + within;
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => return Some(stream),
+                    Err(_) if Instant::now() >= deadline => return None,
+                    Err(_) => thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        };
+        TcpClientInterface::start_read_loop(Arc::clone(&iface));
+        thread::sleep(Duration::from_secs_f64(TcpClientInterface::SHORT_LIVED_CONNECTION_SECS + 0.5));
+        drop(server);
+        let second = dialled_within(Duration::from_secs(3));
+        assert!(second.is_some(), "the next connection waited although the last one had lasted");
+
+        // This one ends at once, as a peer that turns us away ends it.
+        drop(second);
+        assert!(dialled_within(Duration::from_secs(3)).is_none(), "a peer that turned us away was dialled again at once");
+        iface.lock().unwrap().detached = true;
     }
 
     use super::*;
