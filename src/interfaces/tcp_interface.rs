@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 // Shared by all TCP client reconnect loops. When the platform layer sees
 // the network come back (a new network, or its own network access restored)
 // it calls `nudge_reconnect()`, and every reconnect loop attempts at once
-// instead of waiting out its backoff.
+// instead of waiting out its backoff, which begins again at 5 s: right after
+// Wi-Fi is back that attempt can still fail (No route to host, 4 of 23 times
+// on a Pixel 5 with its server on the same Wi-Fi).
 //
 // A generation count, not a bare notify: a nudge that lands while a loop
 // is mid-attempt (connecting, not waiting) must still cut the next wait
@@ -1483,6 +1485,11 @@ impl TcpClientInterface {
                     if nudge_generation() != seen {
                         // Also for a nudge that came during the last attempt.
                         Transport::connection_begins(&name);
+                        // What failed or was cut off without this network says
+                        // nothing about it: the waits begin again at 5 s.
+                        short_lived_streak = 0;
+                        attempts = 0;
+                        lasted = true;
                     }
                     seen = nudge_generation();
                     attempts += 1;
@@ -2130,6 +2137,51 @@ mod tests {
         iface.lock().unwrap().detached = true;
     }
 
+    /// Whether something comes true within 3 s.
+    fn within(done: &dyn Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !done() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    /// The Pixel, 2026-12-21, on a Wi-Fi that came and went: the attempt as the
+    /// network came back failed ("No route to host"), and the next one waited
+    /// for more than a minute. The attempts without a network had counted, and
+    /// so had each connection that the last break had cut off within 10 s.
+    #[test]
+    fn the_waits_begin_again_when_the_network_is_back() {
+        const NAME: &str = "tcp-network-back";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let config = [("name", NAME), ("target_host", "127.0.0.1"), ("target_port", &address.port().to_string())]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .into();
+        let iface = Arc::new(Mutex::new(TcpClientInterface::new(&config).unwrap()));
+        TcpClientInterface::start_read_loop(Arc::clone(&iface));
+        let network_is_back = || {
+            assert!(within(&|| super::WAITING_TO_RECONNECT.lock().unwrap().contains(NAME)), "it waits for its next attempt");
+            super::nudge_reconnect();
+            assert!(within(&|| !Transport::is_connecting(NAME)), "that attempt is over");
+        };
+        for _ in 0..3 {
+            drop(listener.accept().unwrap()); // cut off at once
+            network_is_back();
+        }
+        drop(listener);
+        network_is_back(); // cuts the last one's wait short
+        network_is_back();
+        let listener = TcpListener::bind(address).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        thread::sleep(Duration::from_secs(TcpClientInterface::RECONNECT_WAIT_BASE));
+        assert!(within(&|| listener.accept().is_ok()), "the next attempt comes 5 s after the failed one");
+        iface.lock().unwrap().detached = true;
+    }
+
     /// A connection is being made from the start of its first attempt until
     /// that has connected or failed, and again when the network comes back. In
     /// the waits between the attempts after that it is not.
@@ -2143,13 +2195,6 @@ mod tests {
         let iface = Arc::new(Mutex::new(TcpClientInterface::new(&config).unwrap()));
         assert!(!Transport::is_connecting(NAME), "the first attempt has failed");
 
-        let within = |done: &dyn Fn() -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while !done() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(5));
-            }
-            done()
-        };
         TcpClientInterface::start_read_loop(Arc::clone(&iface));
         assert!(within(&|| super::WAITING_TO_RECONNECT.lock().unwrap().contains(NAME)), "it waits for its next attempt");
         assert!(!Transport::is_connecting(NAME));
