@@ -2,7 +2,7 @@ use crate::destination::{Destination, DestinationType};
 use crate::discovery::{InterfaceAnnounceHandler, InterfaceAnnouncer, InterfaceDiscovery};
 use crate::interfaces::interface::Interface;
 use crate::identity::Identity;
-use crate::own_announces::own_announces;
+use crate::own_announces::{own_announces, Keeps};
 use crate::packet::{Packet, ANNOUNCE, DATA, LINKREQUEST, PROOF, CACHE_REQUEST};
 use crate::{log, LOG_DEBUG, LOG_ERROR, LOG_EXTREME, LOG_NOTICE, LOG_WARNING};
 use once_cell::sync::Lazy;
@@ -309,6 +309,9 @@ pub struct InterfaceStub {
     /// Empty for non-TCP / non-tunnel interfaces.
     /// NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
     pub repr: String,
+    /// The node at the other end forgets the way here as soon as the connection
+    /// ends: an RTNode does, at a Bluetooth link (crate::own_announces).
+    pub forgets_at_once: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -521,6 +524,8 @@ pub struct InterfaceStubConfig {
     pub ifac_signature: Option<Vec<u8>>,
     /// See `InterfaceStub::repr`.
     pub repr: Option<String>,
+    /// See `InterfaceStub::forgets_at_once`.
+    pub forgets_at_once: bool,
 }
 
 #[derive(Default)]
@@ -2079,7 +2084,12 @@ impl Transport {
     /// The interface `iface` is online from now on.
     fn is_back(iface: &mut InterfaceStub) {
         iface.online_at = now();
-        own_announces().back(&iface.name, !iface.repr.is_empty(), iface.online_at);
+        let keeps = match (iface.forgets_at_once, iface.repr.is_empty()) {
+            (true, _) => Keeps::Nothing,
+            (_, true) => Keeps::Paths,
+            (_, false) => Keeps::PathsForTenMinutes,
+        };
+        own_announces().back(&iface.name, keeps, iface.online_at);
     }
 
     /// The interface `name` has come online: the refresh sweep is to look at it
@@ -2194,6 +2204,7 @@ impl Transport {
         iface.ifac_key = config.ifac_key;
         iface.ifac_signature = config.ifac_signature;
         iface.repr = config.repr.unwrap_or_default();
+        iface.forgets_at_once = config.forgets_at_once;
         iface
     }
 
@@ -2346,8 +2357,9 @@ impl Transport {
         // via all other interfaces: 138 announces from the fcm bridge in a
         // 35 min reconnect loop, 24 from the Android app in 40 min, both
         // blocked by the public node's per-destination limiter, so their
-        // direct paths vanished. PARITY-AUDIT-1.5.2.md B22. A TCP connection
-        // that was gone for longer than its node remembers is the exception.
+        // direct paths vanished. PARITY-AUDIT-1.5.2.md B22. The exceptions are
+        // a TCP connection that was gone for longer than its node remembers,
+        // and a Bluetooth link to an RTNode.
         if transitioned_up {
             log(&format!("Interface {} transitioned online", name), LOG_NOTICE, false, false);
             {
@@ -11235,7 +11247,7 @@ pub(crate) mod tests {
 
     impl Wires {
         /// Offline ones, with nothing published yet. Those named tcp have a
-        /// TCP connection's tunnel.
+        /// TCP connection's tunnel, those named ble an RTNode at the other end.
         fn new(names: &[&str]) -> Self {
             {
                 let mut state = TRANSPORT.lock().unwrap();
@@ -11264,6 +11276,7 @@ pub(crate) mod tests {
             let mut stub_config = InterfaceStubConfig::default();
             stub_config.name = name.to_string();
             stub_config.repr = name.contains("tcp").then(|| format!("TCPInterface[{name}/192.0.2.1:4242]"));
+            stub_config.forgets_at_once = name.contains("ble");
             stub_config.online = Some(online);
             stub_config.out = true;
             stub_config.mode = InterfaceStub::MODE_FULL;
@@ -11416,6 +11429,34 @@ pub(crate) mod tests {
         assert!(Transport::interfaces_coming_up_locked(&mut state, now_ts));
         state.up_edges = Some((now_ts - UP_EDGE_GATHER_AT_MOST_SECS, now_ts));
         assert!(!Transport::interfaces_coming_up_locked(&mut state, now_ts));
+    }
+
+    /// The Pixel on an RTNode, 2026-12-21: Bluetooth was off for five seconds,
+    /// the RTNode had forgotten the phone, and for the rest of the hour nobody
+    /// reached it from the LoRa side. The link that is back gets a new announce,
+    /// which goes out on every interface.
+    #[test]
+    fn a_bluetooth_link_that_is_back_is_announced_on_again() {
+        let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = ReceiptStateRestore::new();
+        let _ifaces_restore = InterfacesRestore::new();
+        let wires = Wires::new(&["test-back-ble", "test-back-tcp"]);
+        let address = publish("back");
+        let _stamping = crate::network_stamps::tests::StampingFor::kept_announces();
+        crate::network_stamps::tests::keep_stamp(&address, [7; 14]);
+        wires.all_online(true);
+        assert_eq!(wires.swept().0, [1, 1]);
+        let gone_for_a_moment = |name: &str| {
+            announces_age(60.0);
+            Transport::set_interface_online(name, false);
+            announces_age(5.0);
+            Transport::set_interface_online(name, true);
+        };
+        gone_for_a_moment("test-back-tcp");
+        assert_eq!(wires.swept().0, [0, 0], "the server has it still");
+        gone_for_a_moment("test-back-ble");
+        let (counts, sent) = wires.swept();
+        assert_eq!((counts, sent.len()), (vec![1, 1], 1));
     }
 
     /// An RNS 1.6 node takes six announces of an address that come less than an

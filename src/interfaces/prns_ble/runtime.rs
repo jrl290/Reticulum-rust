@@ -277,6 +277,7 @@ fn apply_transport(effect: Effect) {
             config.online = Some(false);
             config.bitrate = Some(BITRATE);
             config.announce_cap = Some(crate::reticulum::ANNOUNCE_CAP / 100.0);
+            config.forgets_at_once = true;
             Transport::register_interface_stub_config(config);
             Transport::set_interface_online(&name, true);
         }

@@ -51,6 +51,12 @@
 //! connections. So the last announce made of an address is kept, and a
 //! connection that comes up later carries that one.
 //!
+//! An RTNode at the other end of a Bluetooth link forgets the way here as soon
+//! as the link ends, and takes no announce that it has heard before. So a link
+//! that comes back gets a new one, up to three of the six within the hour where
+//! there are other connections: a phone at the edge of its range loses the link
+//! many times an hour, and a server that has forgotten it needs one as well.
+//!
 //! This is kept in storage, since a node goes on counting while an app is
 //! closed and started again.
 
@@ -74,6 +80,22 @@ pub const TARGET_SECS: f64 = 3600.0 + 60.0;
 
 /// How many may count against it (Interface.DEFAULT_AR_GRACE).
 const GRACE: u32 = 5;
+
+/// How many may count against it at the other nodes when a Bluetooth link gets
+/// another.
+const LINK_GRACE: u32 = 2;
+
+/// What the node at a connection's other end keeps of the addresses behind it
+/// when it is lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Keeps {
+    /// The paths to them: the nodes that hear a radio.
+    Paths,
+    /// The paths to them, for ten minutes: at a TCP connection.
+    PathsForTenMinutes,
+    /// Only that it has heard their announces: an RTNode at a Bluetooth link.
+    Nothing,
+}
 
 /// A node drops a count an hour after the last announce it took
 /// (Transport.RATE_TABLE_RETAIN). It looks through 1024 addresses every five
@@ -130,6 +152,9 @@ struct Connection {
     heard_at: f64,
     /// How many count against the address.
     too_soon: u32,
+    /// The node has heard the last announce and lost the way it came by.
+    #[serde(default)]
+    wants_new: bool,
 }
 
 impl Connection {
@@ -158,6 +183,11 @@ impl Connection {
         }
     }
 
+    /// How many count against the address `now`.
+    fn count(&self, now: f64) -> u32 {
+        if now - self.heard_at < COUNT_KEPT_SECS { self.too_soon } else { 0 }
+    }
+
     /// Worth keeping: it is up, or the node may have a count still.
     fn is_kept(&self, now: f64) -> bool {
         self.up_until.is_none() || now - self.at.max(self.heard_at) < COUNT_KEPT_SECS
@@ -184,6 +214,12 @@ impl Address {
             (0.0..TARGET_SECS).contains(&(now - last.at)) && last.ratchet == ratchet && last.says() == Some(says)
         };
         self.last.as_ref().filter(fits)
+    }
+
+    /// Whether the nodes at the other connections take enough announces still
+    /// for one that only the Bluetooth link `interface` needs.
+    fn spares_one_for(&self, interface: &str, now: f64) -> bool {
+        self.on.iter().all(|(name, connection)| name == interface || connection.count(now) <= LINK_GRACE)
     }
 
     /// Whether `announce`, or its data, is one without a stamp that follows one
@@ -236,11 +272,12 @@ impl OwnAnnounces {
     /// (`says`), and another connection has it.
     ///
     /// With no other connection up, only a new one will do: nodes that heard
-    /// the last one have it by a way that is gone, and don't take it again.
+    /// the last one have it by a way that is gone, and don't take it again. Nor
+    /// does an RTNode whose Bluetooth link was gone.
     pub(crate) fn to_repeat(&self, address: &[u8], says: &[u8], ratchet: bool, interface: &str, now: f64) -> Option<Vec<u8>> {
         let entry = self.addresses.get(address)?;
         let last = entry.last_that_says(says, ratchet, now)?;
-        if entry.on.get(interface).is_some_and(|connection| connection.has(last)) {
+        if entry.on.get(interface).is_some_and(|connection| connection.has(last) || connection.wants_new) {
             return None;
         }
         let is_around = !entry.waits_on.is_empty() || entry.on.values().any(|connection| connection.has(last));
@@ -319,6 +356,7 @@ impl OwnAnnounces {
         connection.carried = Some(which);
         connection.at = now;
         connection.up_until = None;
+        connection.wants_new = false;
         self.write_soon();
     }
 
@@ -330,16 +368,26 @@ impl OwnAnnounces {
         self.write_soon();
     }
 
-    /// The connection `interface` is back. A node `forgets` the addresses behind
-    /// a lost TCP connection after ten minutes, and those behind a radio only
-    /// with their paths. Written at once: an app that is opened for a minute
-    /// every few minutes is not to find that it was last up an hour ago.
-    pub(crate) fn back(&mut self, interface: &str, forgets: bool, now: f64) {
-        for connection in self.addresses.values_mut().filter_map(|entry| entry.on.get_mut(interface)) {
+    /// The connection `interface` is back, and its node has kept `keeps`.
+    /// Written at once: an app that is opened for a minute every few minutes is
+    /// not to find that it was last up an hour ago.
+    pub(crate) fn back(&mut self, interface: &str, keeps: Keeps, now: f64) {
+        for entry in self.addresses.values_mut() {
+            let spares_one = entry.spares_one_for(interface, now);
+            let Some(connection) = entry.on.get_mut(interface) else { continue };
             let Some(until) = connection.up_until.take() else { continue };
-            if forgets && now - until >= LOST_CONNECTION_MEMORY_SECS {
-                connection.carried = None;
-                connection.node_has = None;
+            match keeps {
+                Keeps::PathsForTenMinutes if now - until >= LOST_CONNECTION_MEMORY_SECS => {
+                    connection.carried = None;
+                    connection.node_has = None;
+                }
+                Keeps::Nothing => {
+                    connection.wants_new = spares_one && entry.last.as_ref().is_some_and(|last| connection.has(last));
+                    if connection.wants_new {
+                        connection.carried = None;
+                    }
+                }
+                _ => {}
             }
         }
         self.write_soon();
@@ -516,7 +564,7 @@ mod tests {
                 if gone >= 600.0 {
                     lost.iter().for_each(|i| nodes[*i].path = None);
                 }
-                lost.iter().for_each(|i| own.back(names[*i], true, now));
+                lost.iter().for_each(|i| own.back(names[*i], Keeps::PathsForTenMinutes, now));
                 // What the sweep does.
                 let lacking: Vec<usize> = (0..3).filter(|i| own.carried_at(ADDRESS, SAYS, false, names[*i], now).is_none()).collect();
                 let Some(first) = lacking.first() else { continue };
@@ -623,11 +671,11 @@ mod tests {
         // Gone for nine minutes, then for ten.
         own.lost("a", now + 100.0);
         assert_eq!(repeat(&own, "b", now + 200.0), None, "a is down");
-        own.back("a", true, now + 100.0 + 540.0);
+        own.back("a", Keeps::PathsForTenMinutes, now + 100.0 + 540.0);
         assert_eq!(repeat(&own, "b", now + 700.0), Some(data.clone()));
         assert!(own.has_last(ADDRESS, "a"));
         own.lost("a", now + 700.0);
-        own.back("a", true, now + 1300.0);
+        own.back("a", Keeps::PathsForTenMinutes, now + 1300.0);
         assert!(!own.has_last(ADDRESS, "a"), "its node has forgotten it");
         assert_eq!(repeat(&own, "b", now + 1300.0), None);
         assert_eq!(own.carried_at(ADDRESS, SAYS, false, "a", now + 1300.0), None);
@@ -635,8 +683,74 @@ mod tests {
         // Those that hear a radio have it for as long as their paths.
         own.sent(ADDRESS, "a", &packet, now + 1300.0);
         own.lost("a", now + 1300.0);
-        own.back("a", false, now + 3000.0);
+        own.back("a", Keeps::Paths, now + 3000.0);
         assert!(own.has_last(ADDRESS, "a"));
+    }
+
+    /// An RTNode has lost the way to a phone whose Bluetooth link ended, and
+    /// takes no announce again: it gets a new one. One that was made while the
+    /// link was down is new to it.
+    #[test]
+    fn a_bluetooth_link_that_comes_back_gets_a_new_announce() {
+        let mut own = OwnAnnounces::default();
+        let mut now = 1_000_000.0;
+        let (data, packet) = announce(1);
+        own.made(ADDRESS, &data, false, now);
+        own.sent(ADDRESS, "ble", &packet, now);
+        own.sent(ADDRESS, "tcp", &packet, now);
+        now += 60.0;
+        own.lost("ble", now);
+        own.back("ble", Keeps::Nothing, now + 1.0);
+        assert!(!own.has_last(ADDRESS, "ble"));
+        assert_eq!(own.carried_at(ADDRESS, SAYS, false, "ble", now), None);
+        assert_eq!(own.to_repeat(ADDRESS, SAYS, false, "ble", now), None, "it has heard that one");
+        assert!(own.has_last(ADDRESS, "tcp"));
+        let (data, packet) = announce(2);
+        own.made(ADDRESS, &data, false, now);
+        own.sent(ADDRESS, "ble", &packet, now);
+        assert!(own.has_last(ADDRESS, "ble"));
+        own.sent(ADDRESS, "tcp", &packet, now);
+
+        own.lost("ble", now);
+        let (data, packet) = announce(3);
+        own.made(ADDRESS, &data, false, now);
+        own.sent(ADDRESS, "tcp", &packet, now);
+        own.back("ble", Keeps::Nothing, now + 1.0);
+        assert_eq!(own.to_repeat(ADDRESS, SAYS, false, "ble", now), Some(data), "one count for both");
+    }
+
+    /// A phone at the edge of an RTNode's range loses the link every two
+    /// minutes. That takes no more than half of what the servers take in an
+    /// hour. Where the link is all it has, the six are for it.
+    #[test]
+    fn a_bluetooth_link_that_comes_and_goes_leaves_some_for_the_servers() {
+        for (servers, new_ones) in [(&["tcp"][..], 4), (&[], 6)] {
+            let mut own = OwnAnnounces::default();
+            let start = 1_000_000.0;
+            let mut out = 0;
+            for n in 0..30 {
+                let now = start + f64::from(n) * 120.0;
+                if n > 0 {
+                    own.lost("ble", now - 5.0);
+                    own.back("ble", Keeps::Nothing, now);
+                }
+                if own.carried_at(ADDRESS, SAYS, false, "ble", now).is_none() && own.to_repeat(ADDRESS, SAYS, false, "ble", now).is_none() {
+                    let (data, packet) = announce(n);
+                    own.made(ADDRESS, &data, false, now);
+                    if own.open_at(ADDRESS, "ble", &packet) <= now {
+                        out += 1;
+                        ["ble"].iter().chain(servers).for_each(|name| own.sent(ADDRESS, name, &packet, now));
+                    }
+                }
+            }
+            assert_eq!(out, new_ones, "with {servers:?}");
+            // A server that has forgotten the phone gets one at once.
+            for name in servers {
+                own.lost(name, start + 3000.0);
+                own.back(name, Keeps::PathsForTenMinutes, start + 3650.0);
+                assert_eq!(own.open_at(ADDRESS, name, &announce(99).1), 0.0);
+            }
+        }
     }
 
     /// One without a stamp goes out whenever it is made and counts for nothing.
@@ -702,12 +816,12 @@ mod tests {
         assert_eq!(own.addresses.len(), 1, "a count that no node has any more is dropped");
         assert_eq!(own.open_at(ADDRESS, "a", &announce(7).1), now + 60.0 + COUNT_KEPT_SECS, "a's node may have heard b's");
         assert!(!own.has_last(ADDRESS, "b"), "not before it is back");
-        own.back("b", true, now + 300.0 + 590.0);
+        own.back("b", Keeps::PathsForTenMinutes, now + 300.0 + 590.0);
         assert!(own.has_last(ADDRESS, "b"));
         assert_eq!(own.to_repeat(ADDRESS, SAYS, false, "a", now + 900.0), Some(data));
 
         let mut own = OwnAnnounces { addresses: read(&kept).expect("read"), file: None };
-        own.back("b", true, now + 300.0 + 600.0);
+        own.back("b", Keeps::PathsForTenMinutes, now + 300.0 + 600.0);
         assert!(!own.has_last(ADDRESS, "b"), "ten minutes after it was written");
         assert!(read(b"something else").is_none());
     }
