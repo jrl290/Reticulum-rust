@@ -68,6 +68,10 @@ thing — fix the subsystem, do not paper over it in the app.
 - **Interface gating.** All establishment attempts are only initiated
   on interfaces whose `online == true`. AppLinks does not hold a
   `STATE_PENDING` link request against a dead interface.
+- **Sending a message.** `AppLinks::send` goes through a fixed order of
+  steps, once: an open link, the path that is known, a path request on the
+  fast connections, then one on the radios. The app-links repository has them
+  in its README and in `src/send.rs`.
 
 ### Public state surface (the "three lights")
 
