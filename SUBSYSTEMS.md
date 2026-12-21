@@ -142,6 +142,12 @@ the refresh sweep inside `Transport::jobs()`)
   1.5). One that was gone for longer (`LOST_CONNECTION_MEMORY_SECS`,
   counted from the last packet received on it) is announced on when it
   returns, inside the period too.
+- **Announce when a Bluetooth link is back.** An RTNode forgets the phone as
+  soon as the link ends, and takes no announce it has heard before. So the
+  link that is back gets a new announce, which goes out on every interface
+  (`InterfaceStub::forgets_at_once`). Where the phone has other connections,
+  this stops at the fourth announce within the hour, so that two are left for
+  a server that needs one.
 - **Periodic refresh.** Every `refresh_interval` (per published dest)
   the destination is re-announced on every online non-access-point
   interface, with the `app_data` given to `publish_destination` (or the
@@ -158,7 +164,8 @@ the refresh sweep inside `Transport::jobs()`)
   connection, and an announce the node would refuse waits until 65 minutes
   after the last, the application's own included. One without a network stamp
   counts for nothing, since the node drops it. The counts are kept in storage:
-  an app closed and started again within ten minutes announces nothing.
+  an app closed and started again within ten minutes announces nothing on its
+  TCP connections.
   Default guidance: 65 minutes for IN/SINGLE peer destinations. RNS counts
   an announce within an hour of the last one against the address. After
   five of those it passes on one an hour at most, and 1.6 makes no path
