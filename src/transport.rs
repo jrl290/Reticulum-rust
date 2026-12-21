@@ -755,6 +755,10 @@ pub struct PathEntry {
     /// without, and a 1.6 node that asks for the path reads only the first.
     #[serde(default)]
     pub stamped: Option<Vec<u8>>,
+    /// When the destination made that announce, by its own clock (unix
+    /// seconds).
+    #[serde(default)]
+    pub emitted: u64,
 }
 
 impl PathEntry {
@@ -5688,6 +5692,27 @@ impl Transport {
         Self::select_path(&state.path_table, &state.interfaces, destination_hash, now_ts).is_some()
     }
 
+    /// When `destination_hash` made the announce that the best path to it came
+    /// with, by its own clock.
+    pub fn path_emitted(destination_hash: &[u8]) -> Option<u64> {
+        Self::select_path_for(destination_hash).map(|(_, e)| e.emitted)
+    }
+
+    /// Whether there is a path to `destination_hash` from an announce that it
+    /// made after `emitted`. The others are forgotten then: also a shorter one,
+    /// which would be taken first and leads to where it was before.
+    pub fn take_newer_path(destination_hash: &[u8], emitted: u64) -> bool {
+        let mut state = TRANSPORT.lock().unwrap();
+        let Some(paths) = state.path_table.get_mut(destination_hash) else { return false };
+        let newest = paths.iter().map(|path| path.emitted).max().unwrap_or(0);
+        if newest <= emitted {
+            return false;
+        }
+        paths.retain(|path| path.emitted == newest);
+        state.path_table_dirty = true;
+        true
+    }
+
     /// Hop count for the currently-cached path to `destination_hash`, or
     /// `None` if no live path entry exists.
     pub fn path_hops(destination_hash: &[u8]) -> Option<u8> {
@@ -6596,6 +6621,7 @@ impl Transport {
                             packet_hash: packet_hash.clone(),
                             used: false,
                             stamped: Self::extract_announce_app_data(&packet).1.map(|_| packet_hash.clone()),
+                            emitted: new_blob.as_deref().and_then(|blob| blob.try_into().ok()).map_or(0, random_blob_emitted),
                         };
 
                         // Insert: get or create deque, dedup by ROUTE, push_front,
@@ -15318,6 +15344,34 @@ mod route_eviction_tests {
             packet_hash: vec![0u8; 32],
             ..Default::default()
         }
+    }
+
+    /// A contact goes offline and comes back behind another server, one hop
+    /// farther away. The way it was reached before would still be taken first.
+    #[test]
+    fn a_new_announce_can_take_the_place_of_shorter_older_paths() {
+        use super::{now, InterfaceStub, Transport, TRANSPORT};
+        let dest = vec![0xB7; 16];
+        let servers = ["moved-old", "moved-new"];
+        {
+            let mut state = TRANSPORT.lock().unwrap();
+            for (server, hops, emitted) in [(servers[0], 2, 1000), (servers[1], 3, 2000)] {
+                state.interfaces.push(InterfaceStub { name: server.to_string(), out: true, online: true, ..Default::default() });
+                admit_route(state.path_table.entry(dest.clone()).or_default(), PathEntry { emitted, ..route(server, hops, now()) });
+            }
+        }
+        assert_eq!(Transport::next_hop_interface(&dest).as_deref(), Some(servers[0]));
+        assert_eq!(Transport::path_emitted(&dest), Some(1000));
+
+        assert!(!Transport::take_newer_path(&dest, 2000));
+        assert_eq!(Transport::path_hops(&dest), Some(2));
+        assert!(Transport::take_newer_path(&dest, 1000));
+        assert_eq!(Transport::next_hop_interface(&dest).as_deref(), Some(servers[1]));
+        assert_eq!(Transport::path_emitted(&dest), Some(2000));
+
+        let mut state = TRANSPORT.lock().unwrap();
+        state.path_table.remove(&dest);
+        state.interfaces.retain(|i| !servers.contains(&i.name.as_str()));
     }
 
     /// The 2026-09-24 case: a bridge announces over the LAN (1 hop), and the
