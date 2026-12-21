@@ -1132,6 +1132,14 @@ pub type InterfaceDownListener = Arc<dyn Fn(&str) + Send + Sync>;
 static INTERFACE_DOWN_LISTENERS: Lazy<Mutex<Vec<InterfaceDownListener>>> =
     Lazy::new(|| Mutex::new(Vec::new()));
 
+/// The connections that are being made, and since when
+/// ([`Transport::wait_until_initialized`]).
+static CONNECTING: Lazy<(Mutex<HashMap<String, Instant>>, Condvar)> = Lazy::new(Default::default);
+
+/// One that is not up after this has failed. The TCP client gives its connect
+/// the same time, but the lookup of a name before it can take longer.
+const CONNECTING_FOR: Duration = Duration::from_secs(crate::interfaces::tcp_interface::TcpClientInterface::INITIAL_CONNECT_TIMEOUT);
+
 /// `Transport::interface_up_edges`.
 static INTERFACE_UP_EDGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -2404,6 +2412,39 @@ impl Transport {
     /// (see InterfaceDownListener).
     pub fn add_interface_down_listener(listener: InterfaceDownListener) {
         INTERFACE_DOWN_LISTENERS.lock().unwrap().push(listener);
+    }
+
+    /// The connection `name` is being made: for the first time, or again at
+    /// once after it was lost or the network came back. The attempts after a
+    /// failed one, which wait longer and longer, are not counted.
+    pub(crate) fn connection_begins(name: &str) {
+        CONNECTING.0.lock().unwrap().insert(name.to_string(), Instant::now());
+    }
+
+    /// The connection `name` has connected or failed.
+    pub(crate) fn connection_ends(name: &str) {
+        if CONNECTING.0.lock().unwrap().remove(name).is_some() {
+            CONNECTING.1.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_connecting(name: &str) -> bool {
+        CONNECTING.0.lock().unwrap().contains_key(name)
+    }
+
+    /// Blocks until every connection has connected or failed: at the start, and
+    /// when an app that was suspended has lost its connections and makes them
+    /// again.
+    pub fn wait_until_initialized() {
+        let mut connecting = CONNECTING.0.lock().unwrap();
+        while let Some(last) = connecting.values().max() {
+            let left = CONNECTING_FOR.saturating_sub(last.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            connecting = CONNECTING.1.wait_timeout(connecting, left).unwrap().0;
+        }
     }
 
     /// The names of the interfaces online now, spawned ones (AutoInterface

@@ -20,9 +20,16 @@ use std::time::{Duration, Instant};
 static RECONNECT_NUDGE: once_cell::sync::Lazy<(Mutex<u64>, Condvar)> =
     once_cell::sync::Lazy::new(|| (Mutex::new(0), Condvar::new()));
 
+/// The clients that wait before their next attempt.
+static WAITING_TO_RECONNECT: once_cell::sync::Lazy<Mutex<std::collections::HashSet<String>>> =
+    once_cell::sync::Lazy::new(Default::default);
+
 /// Wake all TCP client reconnect loops immediately, or cut their next wait
 /// short if they are mid-attempt. Safe to call from any thread, including C FFI.
 pub fn nudge_reconnect() {
+    for name in WAITING_TO_RECONNECT.lock().unwrap().iter() {
+        Transport::connection_begins(name);
+    }
     let (lock, cvar) = &*RECONNECT_NUDGE;
     let mut generation = lock.lock().unwrap();
     *generation = generation.wrapping_add(1);
@@ -351,8 +358,12 @@ impl TcpClientInterface {
     fn initial_connect(&mut self) -> Result<(), String> {
         crate::log(&format!("TCP connecting to {}:{}...", self.target_ip, self.target_port), crate::LOG_NOTICE, false, false);
         println!("Establishing TCP connection for {}...", self.to_string());
-        
-        match self.connect(true) {
+        let name = self.base.name.clone().unwrap_or_default();
+        Transport::connection_begins(&name);
+        let connected = self.connect(true);
+        Transport::connection_ends(&name);
+
+        match connected {
             Ok(_) => {
                 crate::log(&format!("TCP connection established to {}:{}", self.target_ip, self.target_port), crate::LOG_NOTICE, false, false);
                 println!("TCP connection for {} established", self.to_string());
@@ -1423,6 +1434,10 @@ impl TcpClientInterface {
                     let mut iface = interface.lock().unwrap();
                     iface.base.online = false;
                     if let Some(name) = &iface.base.name {
+                        if is_initiator && lasted {
+                            // It is made again at once, below.
+                            Transport::connection_begins(name);
+                        }
                         Transport::set_interface_online(name, false);
                     }
                     iface.socket = None;
@@ -1451,6 +1466,7 @@ impl TcpClientInterface {
                 // closing us at once; a connection that lasted resets to 0.
                 let mut attempts = short_lived_streak;
                 let mut seen = nudge_generation();
+                let name = interface.lock().unwrap().base.name.clone().unwrap_or_default();
                 let reconnected = 'reconnect: loop {
                     // Exponential backoff, capped at RECONNECT_WAIT_MAX: 5 s;
                     // 10 s; 20 s; 40 s … 300 s. After a connection that had
@@ -1459,7 +1475,15 @@ impl TcpClientInterface {
                     // Wait up to `wait_secs`, but not once the platform has
                     // said the network is back — including during the last
                     // attempt (see RECONNECT_NUDGE).
+                    if wait_secs > 0 {
+                        WAITING_TO_RECONNECT.lock().unwrap().insert(name.clone());
+                    }
                     wait_or_nudge(wait_secs, seen);
+                    WAITING_TO_RECONNECT.lock().unwrap().remove(&name);
+                    if nudge_generation() != seen {
+                        // Also for a nudge that came during the last attempt.
+                        Transport::connection_begins(&name);
+                    }
                     seen = nudge_generation();
                     attempts += 1;
 
@@ -1470,12 +1494,14 @@ impl TcpClientInterface {
 
                     if detached {
                         crate::log("TCP reconnect: interface detached, giving up", crate::LOG_NOTICE, false, false);
+                        Transport::connection_ends(&name);
                         break 'reconnect false;
                     }
 
                     if let Some(max) = max_tries {
                         if attempts as usize > max {
                             crate::log(&format!("TCP reconnect: max attempts ({}) reached, giving up", max), crate::LOG_ERROR, false, false);
+                            Transport::connection_ends(&name);
                             break 'reconnect false;
                         }
                     }
@@ -1485,6 +1511,7 @@ impl TcpClientInterface {
                         let mut iface = interface.lock().unwrap();
                         iface.connect(false)
                     };
+                    Transport::connection_ends(&name);
 
                     match result {
                         Ok(()) => {
@@ -2075,16 +2102,81 @@ mod tests {
                 }
             }
         };
+        // Whoever hears that it is lost can tell that it is being made again.
+        const NAME: &str = "tcp-replaced-at-once";
+        iface.lock().unwrap().base.name = Some(NAME.to_string());
+        let (tells, lost) = std::sync::mpsc::channel();
+        let tells = Mutex::new(tells);
+        Transport::add_interface_down_listener(Arc::new(move |name: &str| {
+            if name == NAME {
+                let _ = tells.lock().unwrap().send(Transport::is_connecting(NAME));
+            }
+        }));
         TcpClientInterface::start_read_loop(Arc::clone(&iface));
         thread::sleep(Duration::from_secs_f64(TcpClientInterface::SHORT_LIVED_CONNECTION_SECS + 0.5));
+        // Only now: other tests put their own interfaces in place of all others.
+        let stub = crate::transport::InterfaceStubConfig { name: NAME.to_string(), online: Some(true), ..Default::default() };
+        Transport::register_interface_stub_config(stub);
         drop(server);
         let second = dialled_within(Duration::from_secs(3));
         assert!(second.is_some(), "the next connection waited although the last one had lasted");
+        assert_eq!(lost.recv_timeout(Duration::from_secs(1)), Ok(true));
+        thread::sleep(Duration::from_millis(50));
+        assert!(!Transport::is_connecting(NAME), "it has connected");
 
         // This one ends at once, as a peer that turns us away ends it.
         drop(second);
         assert!(dialled_within(Duration::from_secs(3)).is_none(), "a peer that turned us away was dialled again at once");
         iface.lock().unwrap().detached = true;
+    }
+
+    /// A connection is being made from the start of its first attempt until
+    /// that has connected or failed, and again when the network comes back. In
+    /// the waits between the attempts after that it is not.
+    #[test]
+    fn a_connection_is_being_made_until_it_has_connected_or_failed() {
+        const NAME: &str = "tcp-being-made";
+        let nobody = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let config = [("name", NAME), ("target_host", "127.0.0.1"), ("target_port", &nobody.to_string())]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .into();
+        let iface = Arc::new(Mutex::new(TcpClientInterface::new(&config).unwrap()));
+        assert!(!Transport::is_connecting(NAME), "the first attempt has failed");
+
+        let within = |done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !done() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            done()
+        };
+        TcpClientInterface::start_read_loop(Arc::clone(&iface));
+        assert!(within(&|| super::WAITING_TO_RECONNECT.lock().unwrap().contains(NAME)), "it waits for its next attempt");
+        assert!(!Transport::is_connecting(NAME));
+        let attempt = iface.lock().unwrap();
+        super::nudge_reconnect();
+        assert!(Transport::is_connecting(NAME), "the network is back");
+        drop(attempt);
+        assert!(within(&|| !Transport::is_connecting(NAME)), "that attempt has failed as well");
+        iface.lock().unwrap().detached = true;
+    }
+
+    /// Whoever waits for the connections goes on as soon as the last of them has
+    /// connected or failed.
+    #[test]
+    fn the_wait_for_the_connections_ends_with_the_last_of_them() {
+        const NAMES: [&str; 2] = ["tcp-first", "tcp-last"];
+        NAMES.into_iter().for_each(Transport::connection_begins);
+        let (tells, over) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            Transport::wait_until_initialized();
+            let _ = tells.send(());
+        });
+        Transport::connection_ends(NAMES[0]);
+        assert!(over.recv_timeout(Duration::from_millis(100)).is_err(), "one of them is still being made");
+        Transport::connection_ends(NAMES[1]);
+        // Other tests make connections meanwhile, none for longer than 5 s.
+        assert!(over.recv_timeout(Duration::from_secs(8)).is_ok());
     }
 
     use super::*;
