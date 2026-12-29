@@ -93,6 +93,10 @@ const FREQ_MIN: u64 = 137_000_000;
 const FREQ_MAX: u64 = 3_000_000_000;
 const REQUIRED_FW_VER_MAJ: u8 = 1;
 const REQUIRED_FW_VER_MIN: u8 = 52;
+// Bring-up over Bluetooth, as in stock RNS: wait up to 5 s for the answer to
+// detect (a serial port gets a fixed 0.2 s), and pause 2 s after setting the radio.
+const BLE_DETECT_TIMEOUT: Duration = Duration::from_secs(5);
+const BLE_PAUSE_AFTER_RADIO: Duration = Duration::from_secs(2);
 const RSSI_OFFSET: i16 = 157;
 const CALLSIGN_MAX_LEN: usize = 32;
 const RECONNECT_WAIT: Duration = Duration::from_secs(5);
@@ -658,6 +662,11 @@ impl ConnectionType {
 		matches!(self, ConnectionType::Callback(_))
 	}
 
+	/// The apps hand the interface their Bluetooth link through the callback.
+	fn carries_bluetooth(&self) -> bool {
+		matches!(self, ConnectionType::Ble(_) | ConnectionType::Callback(_))
+	}
+
 	fn tcp_last_activity(&self) -> Option<Instant> {
 		match self {
 			ConnectionType::Tcp(conn) => Some(conn.last_activity()),
@@ -1221,6 +1230,22 @@ impl RNodeInterface {
 		self.inner.lock().unwrap().should_read_display = false;
 	}
 
+	/// Wait for the RNode's answer to detect: its detect reply and the firmware
+	/// version it sends right after. Over a serial port the wait is a fixed
+	/// 0.2 s. Over Bluetooth it looks every 0.1 s for up to 5 s, as stock RNS
+	/// does: after a reconnect the firmware drops its replies until the link
+	/// is encrypted again (BLESerial::write checks bt_client_authenticated).
+	fn wait_for_detect_answer(bluetooth: bool, answered: impl Fn() -> bool) {
+		if !bluetooth {
+			thread::sleep(Duration::from_millis(200));
+			return;
+		}
+		let started = Instant::now();
+		while !answered() && started.elapsed() < BLE_DETECT_TIMEOUT {
+			thread::sleep(Duration::from_millis(100));
+		}
+	}
+
 	pub fn configure_device(&self) -> io::Result<()> {
 		// Reset state
 		{
@@ -1238,7 +1263,11 @@ impl RNodeInterface {
 
 		// Send detect command
 		self.detect()?;
-		thread::sleep(Duration::from_millis(200));
+		let bluetooth = self.inner.lock().unwrap().connection.carries_bluetooth();
+		Self::wait_for_detect_answer(bluetooth, || {
+			let inner = self.inner.lock().unwrap();
+			inner.detected && inner.maj_version != 0
+		});
 
 		// Check if detected
 		{
@@ -1270,6 +1299,9 @@ impl RNodeInterface {
 
 		// Initialize radio
 		self.init_radio()?;
+		if bluetooth {
+			thread::sleep(BLE_PAUSE_AFTER_RADIO);
+		}
 
 		// Validate radio state
 		let delay = {
@@ -1325,13 +1357,19 @@ impl RNodeInterface {
 		thread::sleep(Duration::from_secs(2));
 
 		// Send detect command (lock briefly, then release)
-		{
+		let bluetooth = {
 			let iface = interface.lock().unwrap();
 			iface.detect()?;
-		}
+			let bluetooth = iface.inner.lock().unwrap().connection.carries_bluetooth();
+			bluetooth
+		};
 
-		// Give device time to respond — read loop processes bytes while we sleep
-		thread::sleep(Duration::from_millis(200));
+		// The read loop processes the answer while this waits.
+		Self::wait_for_detect_answer(bluetooth, || {
+			let iface = interface.lock().unwrap();
+			let inner = iface.inner.lock().unwrap();
+			inner.detected && inner.maj_version != 0
+		});
 
 		// Check if detected
 		{
@@ -1365,6 +1403,9 @@ impl RNodeInterface {
 		{
 			let iface = interface.lock().unwrap();
 			iface.init_radio()?;
+		}
+		if bluetooth {
+			thread::sleep(BLE_PAUSE_AFTER_RADIO);
 		}
 
 		// Validate radio state after a delay
@@ -2561,4 +2602,87 @@ pub struct RNodeStats {
 	pub temperature: Option<i8>,
 	pub firmware_maj: u8,
 	pub firmware_min: u8,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// An RNode on the far side of the apps' Bluetooth callback. It answers
+	/// detect, the firmware version, platform and MCU after `detect_delay`
+	/// (never, if None), and echoes each radio setting at once, as the
+	/// firmware does.
+	fn callback_rnode(detect_delay: Option<Duration>) -> Arc<Mutex<RNodeInterface>> {
+		let feed: Arc<Mutex<Option<Sender<u8>>>> = Arc::new(Mutex::new(None));
+		let to_iface = Arc::clone(&feed);
+		let send_fn: Arc<dyn Fn(&[u8]) -> bool + Send + Sync> = Arc::new(move |data: &[u8]| {
+			let Some(tx) = to_iface.lock().unwrap().clone() else { return false };
+			let frame_bytes = |body: &[u8]| {
+				let mut bytes = vec![KISS_FEND];
+				bytes.extend_from_slice(body);
+				bytes.push(KISS_FEND);
+				bytes
+			};
+			let mut late = Vec::new();
+			for frame in data.split(|&b| b == KISS_FEND).filter(|f| !f.is_empty()) {
+				match frame[0] {
+					CMD_DETECT => late.extend(frame_bytes(&[CMD_DETECT, DETECT_RESP])),
+					CMD_FW_VERSION => late.extend(frame_bytes(&[CMD_FW_VERSION, 1, 85])),
+					CMD_PLATFORM => late.extend(frame_bytes(&[CMD_PLATFORM, PLATFORM_ESP32])),
+					CMD_MCU => late.extend(frame_bytes(&[CMD_MCU, 0x81])), // the firmware's MCU_ESP32
+					CMD_FREQUENCY | CMD_BANDWIDTH | CMD_TXPOWER | CMD_SF | CMD_CR | CMD_RADIO_STATE
+					| CMD_ST_ALOCK | CMD_LT_ALOCK => {
+						for b in frame_bytes(frame) {
+							let _ = tx.send(b);
+						}
+					}
+					_ => {}
+				}
+			}
+			if let (false, Some(delay)) = (late.is_empty(), detect_delay) {
+				thread::spawn(move || {
+					thread::sleep(delay);
+					for b in late {
+						let _ = tx.send(b);
+					}
+				});
+			}
+			true
+		});
+		let config = RNodeRadioConfig {
+			frequency: 914_875_000,
+			bandwidth: 125_000,
+			txpower: 17,
+			sf: 10,
+			cr: 5,
+			flow_control: false,
+			st_alock: None,
+			lt_alock: None,
+			id_interval: None,
+			id_callsign: None,
+		};
+		let (iface, tx) = RNodeInterface::new_with_callback("test-rnode", send_fn, config).unwrap();
+		*feed.lock().unwrap() = Some(tx);
+		let interface = Arc::new(Mutex::new(iface));
+		RNodeInterface::start_read_loop(Arc::clone(&interface), Arc::new(Mutex::new(crate::transport::Transport)));
+		interface
+	}
+
+	// After a reconnect the firmware drops its replies until the Bluetooth
+	// link is encrypted again, so its answer to detect can come late.
+	#[test]
+	fn bluetooth_rnode_answering_detect_after_a_second_is_configured() {
+		let interface = callback_rnode(Some(Duration::from_secs(1)));
+		RNodeInterface::configure_device_shared(&interface).expect("configure");
+		assert!(interface.lock().unwrap().inner.lock().unwrap().online);
+	}
+
+	#[test]
+	fn bluetooth_rnode_never_answering_detect_fails_after_the_wait() {
+		let interface = callback_rnode(None);
+		let started = Instant::now();
+		let err = RNodeInterface::configure_device_shared(&interface).unwrap_err();
+		assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+		assert!(started.elapsed() < Duration::from_secs(9));
+	}
 }
