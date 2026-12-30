@@ -620,7 +620,7 @@ pub type RnsRNodeSendFn =
 /// `RnsRNodeRadioConfig` and remain valid for the duration of this call. If
 /// `cfg.id_beacon_set != 0`, `cfg.id_callsign` must point to at least
 /// `cfg.id_callsign_len` valid bytes.
-#[cfg(feature = "serial")]
+#[cfg(feature = "rnode")]
 #[no_mangle]
 pub unsafe extern "C" fn rns_rnode_iface_register(
     name: *const c_char,
@@ -689,7 +689,7 @@ pub unsafe extern "C" fn rns_rnode_iface_register(
 ///
 /// # Safety
 /// Same as [`rns_rnode_iface_register`].
-#[cfg(feature = "serial")]
+#[cfg(feature = "rnode")]
 #[no_mangle]
 pub unsafe extern "C" fn rns_rnode_iface_create(
     name: *const c_char,
@@ -748,7 +748,7 @@ pub unsafe extern "C" fn rns_rnode_iface_create(
 /// wire it into the Transport. Blocks for ~2-4 seconds.
 ///
 /// Returns 0 on success, -1 on error (check [`rns_last_error`]).
-#[cfg(feature = "serial")]
+#[cfg(feature = "rnode")]
 #[no_mangle]
 pub unsafe extern "C" fn rns_rnode_iface_configure(handle: u64) -> i32 {
     match crate::ffi::rnode_iface_configure(handle) {
@@ -767,7 +767,7 @@ pub unsafe extern "C" fn rns_rnode_iface_configure(handle: u64) -> i32 {
 ///
 /// # Safety
 /// `data` must point to at least `len` valid bytes.
-#[cfg(feature = "serial")]
+#[cfg(feature = "rnode")]
 #[no_mangle]
 pub unsafe extern "C" fn rns_rnode_iface_feed(
     handle: u64,
@@ -793,7 +793,7 @@ pub unsafe extern "C" fn rns_rnode_iface_feed(
 ///
 /// # Safety
 /// `out` must point to a valid, writable [`RnsRNodeStats`].
-#[cfg(feature = "serial")]
+#[cfg(feature = "rnode")]
 #[no_mangle]
 pub unsafe extern "C" fn rns_rnode_iface_get_stats(
     handle: u64,
@@ -849,7 +849,7 @@ pub unsafe extern "C" fn rns_rnode_iface_get_stats(
 
 /// Send the configured ID-beacon callsign immediately.
 /// Returns 0 on success, -1 on error.
-#[cfg(feature = "serial")]
+#[cfg(feature = "rnode")]
 #[no_mangle]
 pub extern "C" fn rns_rnode_iface_id_beacon_now(handle: u64) -> i32 {
     match crate::ffi::rnode_iface_id_beacon_now(handle) {
@@ -865,7 +865,7 @@ pub extern "C" fn rns_rnode_iface_id_beacon_now(handle: u64) -> i32 {
 /// binding. The bridge must stop calling [`rns_rnode_iface_feed`] before
 /// invoking this.
 /// Returns 0 on success, -1 on error.
-#[cfg(feature = "serial")]
+#[cfg(feature = "rnode")]
 #[no_mangle]
 pub extern "C" fn rns_rnode_iface_deregister(handle: u64) -> i32 {
     match crate::ffi::rnode_iface_deregister(handle) {

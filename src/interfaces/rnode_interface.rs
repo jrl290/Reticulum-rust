@@ -8,14 +8,19 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use btleplug::api::{Central, Manager as _, Peripheral as _, ScanFilter, WriteType};
-use btleplug::platform::{Adapter, Manager, Peripheral};
-use futures::StreamExt;
-use serialport::SerialPort;
 use socket2::{SockRef, TcpKeepalive};
-use tokio::runtime::Runtime;
-use tokio::sync::mpsc as tokio_mpsc;
-use uuid::Uuid;
+// A serial port, and Bluetooth driven from here (btleplug), come with the
+// "serial" feature. The callback connection the phone apps use needs neither.
+#[cfg(feature = "serial")]
+use {
+	btleplug::api::{Central, Manager as _, Peripheral as _, ScanFilter, WriteType},
+	btleplug::platform::{Adapter, Manager, Peripheral},
+	futures::StreamExt,
+	serialport::SerialPort,
+	tokio::runtime::Runtime,
+	tokio::sync::mpsc as tokio_mpsc,
+	uuid::Uuid,
+};
 
 use crate::interfaces::interface::InterfaceMode;
 use crate::transport::Transport as RnsTransport;
@@ -110,12 +115,19 @@ const FB_PIXEL_WIDTH: usize = 64;
 const FB_BITS_PER_PIXEL: usize = 1;
 const FB_PIXELS_PER_BYTE: usize = 8 / FB_BITS_PER_PIXEL;
 const FB_BYTES_PER_LINE: usize = FB_PIXEL_WIDTH / FB_PIXELS_PER_BYTE;
+#[cfg(feature = "serial")]
 const BLE_UART_SERVICE_UUID: Uuid = Uuid::from_u128(0x6e400001b5a3f393e0a9e50e24dcca9e);
+#[cfg(feature = "serial")]
 const BLE_UART_RX_UUID: Uuid = Uuid::from_u128(0x6e400002b5a3f393e0a9e50e24dcca9e);
+#[cfg(feature = "serial")]
 const BLE_UART_TX_UUID: Uuid = Uuid::from_u128(0x6e400003b5a3f393e0a9e50e24dcca9e);
+#[cfg(feature = "serial")]
 const BLE_SCAN_TIMEOUT: Duration = Duration::from_millis(2000);
+#[cfg(feature = "serial")]
 const BLE_CONNECT_TIMEOUT: Duration = Duration::from_millis(5000);
+#[cfg(feature = "serial")]
 const BLE_RECONNECT_DELAY: Duration = Duration::from_secs(1);
+#[cfg(feature = "serial")]
 const BLE_WRITE_CHUNK: usize = 20;
 
 // Battery states
@@ -146,6 +158,7 @@ pub enum ConnectionInfo {
 	Ble { target: BleTarget },
 }
 
+#[cfg(feature = "serial")]
 struct BLEConnection {
 	write_tx: tokio_mpsc::UnboundedSender<Vec<u8>>,
 	read_rx: Receiver<u8>,
@@ -153,6 +166,7 @@ struct BLEConnection {
 	_runtime: Arc<Runtime>,
 }
 
+#[cfg(feature = "serial")]
 #[derive(Debug)]
 struct BleState {
 	connected: bool,
@@ -161,6 +175,7 @@ struct BleState {
 	must_disconnect: bool,
 }
 
+#[cfg(feature = "serial")]
 impl BLEConnection {
 	fn new(target: BleTarget) -> io::Result<Self> {
 		let runtime = Runtime::new().map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
@@ -515,6 +530,7 @@ fn configure_tcp_socket(stream: &TcpStream) -> io::Result<()> {
 	Ok(())
 }
 
+#[cfg(feature = "serial")]
 async fn find_ble_peripheral(adapter: &Adapter, target: &BleTarget) -> io::Result<Peripheral> {
 	let peripherals = adapter.peripherals().await.map_err(to_io_err)?;
 	for peripheral in peripherals {
@@ -544,8 +560,44 @@ async fn find_ble_peripheral(adapter: &Adapter, target: &BleTarget) -> io::Resul
 	))
 }
 
+#[cfg(feature = "serial")]
 fn to_io_err<E: std::error::Error>(err: E) -> io::Error {
 	io::Error::new(io::ErrorKind::Other, err.to_string())
+}
+
+/// The RNode on a serial port, such as /dev/ttyUSB0.
+#[cfg(feature = "serial")]
+fn open_serial(port_name: &str) -> io::Result<ConnectionType> {
+	let port = serialport::new(port_name, 115200)
+		.timeout(Duration::from_millis(100))
+		.data_bits(serialport::DataBits::Eight)
+		.stop_bits(serialport::StopBits::One)
+		.parity(serialport::Parity::None)
+		.flow_control(serialport::FlowControl::None)
+		.open()?;
+	Ok(ConnectionType::Serial(port))
+}
+
+#[cfg(not(feature = "serial"))]
+fn open_serial(port_name: &str) -> io::Result<ConnectionType> {
+	Err(io::Error::new(
+		io::ErrorKind::Unsupported,
+		format!("{port_name}: this build has no serial ports (the \"serial\" feature)"),
+	))
+}
+
+/// The RNode over Bluetooth, driven from here (btleplug).
+#[cfg(feature = "serial")]
+fn open_ble(target: BleTarget) -> io::Result<ConnectionType> {
+	Ok(ConnectionType::Ble(BLEConnection::new(target)?))
+}
+
+#[cfg(not(feature = "serial"))]
+fn open_ble(target: BleTarget) -> io::Result<ConnectionType> {
+	Err(io::Error::new(
+		io::ErrorKind::Unsupported,
+		format!("{target:?}: this build drives no Bluetooth (the \"serial\" feature); an app hands its link in through new_with_callback"),
+	))
 }
 
 /// Byte-stream connection driven by an externally-supplied TX callback (e.g.
@@ -624,7 +676,9 @@ impl CallbackConnection {
 
 /// Connection type for RNode
 enum ConnectionType {
+	#[cfg(feature = "serial")]
 	Serial(Box<dyn SerialPort>),
+	#[cfg(feature = "serial")]
 	Ble(BLEConnection),
 	Tcp(TCPConnection),
 	Callback(CallbackConnection),
@@ -633,7 +687,9 @@ enum ConnectionType {
 impl ConnectionType {
 	fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
 		match self {
+			#[cfg(feature = "serial")]
 			ConnectionType::Serial(port) => port.read(buf),
+			#[cfg(feature = "serial")]
 			ConnectionType::Ble(conn) => conn.read(buf),
 			ConnectionType::Tcp(conn) => conn.read(buf),
 			ConnectionType::Callback(conn) => conn.read(buf),
@@ -642,7 +698,9 @@ impl ConnectionType {
 
 	fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
 		match self {
+			#[cfg(feature = "serial")]
 			ConnectionType::Serial(port) => port.write_all(data),
+			#[cfg(feature = "serial")]
 			ConnectionType::Ble(conn) => conn.write_all(data),
 			ConnectionType::Tcp(conn) => conn.write_all(data),
 			ConnectionType::Callback(conn) => conn.write_all(data),
@@ -654,7 +712,11 @@ impl ConnectionType {
 	}
 
 	fn is_ble(&self) -> bool {
-		matches!(self, ConnectionType::Ble(_))
+		match self {
+			#[cfg(feature = "serial")]
+			ConnectionType::Ble(_) => true,
+			_ => false,
+		}
 	}
 
 	#[allow(dead_code)]
@@ -664,7 +726,12 @@ impl ConnectionType {
 
 	/// The apps hand the interface their Bluetooth link through the callback.
 	fn carries_bluetooth(&self) -> bool {
-		matches!(self, ConnectionType::Ble(_) | ConnectionType::Callback(_))
+		match self {
+			#[cfg(feature = "serial")]
+			ConnectionType::Ble(_) => true,
+			ConnectionType::Callback(_) => true,
+			_ => false,
+		}
 	}
 
 	fn tcp_last_activity(&self) -> Option<Instant> {
@@ -690,6 +757,7 @@ impl ConnectionType {
 
 	fn ble_connected(&self) -> bool {
 		match self {
+			#[cfg(feature = "serial")]
 			ConnectionType::Ble(conn) => conn.connected(),
 			_ => true,
 		}
@@ -697,6 +765,7 @@ impl ConnectionType {
 
 	fn ble_device_disappeared(&self) -> bool {
 		match self {
+			#[cfg(feature = "serial")]
 			ConnectionType::Ble(conn) => conn.device_disappeared(),
 			_ => false,
 		}
@@ -704,7 +773,9 @@ impl ConnectionType {
 
 	fn close(&mut self) {
 		match self {
+			#[cfg(feature = "serial")]
 			ConnectionType::Serial(_) => {}
+			#[cfg(feature = "serial")]
 			ConnectionType::Ble(conn) => conn.close(),
 			ConnectionType::Tcp(conn) => conn.close(),
 			ConnectionType::Callback(conn) => conn.close(),
@@ -879,21 +950,13 @@ impl RNodeInterface {
 			} else {
 				BleTarget::Name(target.to_string())
 			};
-			let ble = BLEConnection::new(ble_target.clone())?;
 			(
-				ConnectionType::Ble(ble),
+				open_ble(ble_target.clone())?,
 				ConnectionInfo::Ble { target: ble_target },
 			)
 		} else {
-			let port = serialport::new(port_name, 115200)
-				.timeout(Duration::from_millis(100))
-				.data_bits(serialport::DataBits::Eight)
-				.stop_bits(serialport::StopBits::One)
-				.parity(serialport::Parity::None)
-				.flow_control(serialport::FlowControl::None)
-				.open()?;
 			(
-				ConnectionType::Serial(port),
+				open_serial(port_name)?,
 				ConnectionInfo::Serial(port_name.to_string()),
 			)
 		};
@@ -1312,8 +1375,10 @@ impl RNodeInterface {
 		let delay = {
 			let inner = self.inner.lock().unwrap();
 			match &inner.connection {
+				#[cfg(feature = "serial")]
 				ConnectionType::Ble(_) => Duration::from_secs_f32(1.0),
 				ConnectionType::Tcp(_) => Duration::from_secs_f32(1.5),
+				#[cfg(feature = "serial")]
 				ConnectionType::Serial(_) => Duration::from_millis(250),
 				ConnectionType::Callback(_) => Duration::from_secs_f32(1.0),
 			}
@@ -1418,8 +1483,10 @@ impl RNodeInterface {
 			let iface = interface.lock().unwrap();
 			let inner = iface.inner.lock().unwrap();
 			match &inner.connection {
+				#[cfg(feature = "serial")]
 				ConnectionType::Ble(_) => Duration::from_secs_f32(1.0),
 				ConnectionType::Tcp(_) => Duration::from_secs_f32(1.5),
+				#[cfg(feature = "serial")]
 				ConnectionType::Serial(_) => Duration::from_millis(250),
 				ConnectionType::Callback(_) => Duration::from_secs_f32(1.0),
 			}
@@ -1918,18 +1985,9 @@ impl RNodeInterface {
 		drop(iface);
 
 		let new_connection = match connection_info {
-			ConnectionInfo::Serial(port_name) => {
-				let port = serialport::new(port_name, 115200)
-					.timeout(Duration::from_millis(100))
-					.data_bits(serialport::DataBits::Eight)
-					.stop_bits(serialport::StopBits::One)
-					.parity(serialport::Parity::None)
-					.flow_control(serialport::FlowControl::None)
-					.open()?;
-				ConnectionType::Serial(port)
-			}
+			ConnectionInfo::Serial(port_name) => open_serial(&port_name)?,
 			ConnectionInfo::Tcp { host, port } => ConnectionType::Tcp(TCPConnection::new(&host, port)?),
-			ConnectionInfo::Ble { target } => ConnectionType::Ble(BLEConnection::new(target)?),
+			ConnectionInfo::Ble { target } => open_ble(target)?,
 		};
 
 		let iface = interface.lock().unwrap();

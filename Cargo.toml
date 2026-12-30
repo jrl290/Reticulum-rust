@@ -9,7 +9,12 @@ path = "src/bin/rnsd.rs"
 
 [features]
 default = ["serial", "post-interface"]
-serial = ["dep:serialport", "dep:btleplug", "dep:uuid", "dep:futures"]
+# The RNode protocol over bytes the app moves itself (ffi::rnode_iface_*):
+# the phone apps own the Bluetooth link to the RNode and feed its bytes in.
+# No serial port or Bluetooth crate. The Android library builds only this;
+# "serial" includes it for the iPhone app, rnsd and rfed.
+rnode = []
+serial = ["rnode", "dep:serialport", "dep:btleplug", "dep:uuid", "dep:futures"]
 post-interface = ["dep:reqwest", "dep:base64", "dep:serde_json"]
 # Phone-to-RTNode Bluetooth LE (Prns native protocol, central side); the
 # phone apps drive the radio. Off by default: rnsd and rfed never use it.

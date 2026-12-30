@@ -481,11 +481,11 @@ pub fn callback_interface_set_stats(
 // shuttled by a native bridge — e.g. CoreBluetooth on iOS)
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "serial")]
+#[cfg(feature = "rnode")]
 pub use crate::interfaces::rnode_interface::{RNodeRadioConfig, RNodeStats};
 
 /// Internal handle payload for a registered RNode callback interface.
-#[cfg(feature = "serial")]
+#[cfg(feature = "rnode")]
 #[derive(Clone)]
 struct RNodeCallbackHandle {
     name: String,
@@ -512,7 +512,7 @@ struct RNodeCallbackHandle {
 ///   3. Runs the DETECT/init handshake.
 ///   4. Registers a Transport interface stub + outbound handler so packets
 ///      routed to `name` go through `process_outgoing`.
-#[cfg(feature = "serial")]
+#[cfg(feature = "rnode")]
 pub fn rnode_iface_register(
     name: &str,
     send_fn: Arc<dyn Fn(&[u8]) -> bool + Send + Sync>,
@@ -536,7 +536,7 @@ pub fn rnode_iface_register(
 /// blocking inside the handshake. Call [`rnode_iface_configure`] next.
 ///
 /// Returns the handle on success.
-#[cfg(feature = "serial")]
+#[cfg(feature = "rnode")]
 pub fn rnode_iface_create(
     name: &str,
     send_fn: Arc<dyn Fn(&[u8]) -> bool + Send + Sync>,
@@ -576,7 +576,7 @@ pub fn rnode_iface_create(
 /// whose only interface was an RNode never retried its RFed link once the
 /// radio came up. If the stub already existed online (a previous run that
 /// did not clean up), nothing changes.
-#[cfg(any(feature = "serial", test))]
+#[cfg(any(feature = "rnode", test))]
 fn register_rnode_stub_online(name: &str, bitrate: Option<u64>) {
     use crate::transport::{InterfaceStub, InterfaceStubConfig};
 
@@ -591,7 +591,7 @@ fn register_rnode_stub_online(name: &str, bitrate: Option<u64>) {
     Transport::set_interface_online(name, true);
 }
 
-#[cfg(feature = "serial")]
+#[cfg(feature = "rnode")]
 pub fn rnode_iface_configure(iface_handle: u64) -> Result<(), String> {
     use crate::interfaces::rnode_interface::RNodeInterface;
 
@@ -620,7 +620,7 @@ pub fn rnode_iface_configure(iface_handle: u64) -> Result<(), String> {
 /// Push RX bytes (received over BLE/USB) into the RNode interface's read
 /// loop. Bytes are KISS-deframed and routed through the RNode command
 /// codec; CMD_DATA frames are forwarded to `Transport::inbound`.
-#[cfg(feature = "serial")]
+#[cfg(feature = "rnode")]
 pub fn rnode_iface_feed(iface_handle: u64, data: &[u8]) -> Result<(), String> {
     let h: RNodeCallbackHandle =
         get_handle(iface_handle).ok_or_else(|| "invalid RNode handle".to_string())?;
@@ -634,7 +634,7 @@ pub fn rnode_iface_feed(iface_handle: u64, data: &[u8]) -> Result<(), String> {
 
 /// Snapshot of all telemetry the read loop currently knows about (RSSI,
 /// SNR, airtime, battery, temperature, firmware version, …).
-#[cfg(feature = "serial")]
+#[cfg(feature = "rnode")]
 pub fn rnode_iface_get_stats(iface_handle: u64) -> Result<RNodeStats, String> {
     let h: RNodeCallbackHandle =
         get_handle(iface_handle).ok_or_else(|| "invalid RNode handle".to_string())?;
@@ -644,7 +644,7 @@ pub fn rnode_iface_get_stats(iface_handle: u64) -> Result<RNodeStats, String> {
 
 /// Send the configured ID-beacon (callsign) immediately, bypassing the
 /// scheduled interval.
-#[cfg(feature = "serial")]
+#[cfg(feature = "rnode")]
 pub fn rnode_iface_id_beacon_now(iface_handle: u64) -> Result<(), String> {
     let h: RNodeCallbackHandle =
         get_handle(iface_handle).ok_or_else(|| "invalid RNode handle".to_string())?;
@@ -663,7 +663,7 @@ pub fn rnode_iface_id_beacon_now(iface_handle: u64) -> Result<(), String> {
 /// Deregister the RNode interface and tear down the Transport binding.
 /// The native bridge should drop its TX callback and stop feeding bytes
 /// before calling this.
-#[cfg(feature = "serial")]
+#[cfg(feature = "rnode")]
 pub fn rnode_iface_deregister(iface_handle: u64) -> Result<(), String> {
     let h: RNodeCallbackHandle =
         take_handle(iface_handle).ok_or_else(|| "invalid RNode handle".to_string())?;
