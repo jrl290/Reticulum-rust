@@ -1089,7 +1089,12 @@ impl RNodeInterface {
 	}
 
 	pub fn detect(&self) -> io::Result<()> {
+		// The FEND on its own ends a data frame that the RNode may still be
+		// inside, from a link lost while the app was sending. The firmware
+		// treats a FEND that ends a data frame as an end only and ignores what
+		// follows until the next FEND, which would swallow CMD_DETECT.
 		let command = vec![
+			KISS_FEND,
 			KISS_FEND, CMD_DETECT, DETECT_REQ, KISS_FEND,
 			CMD_FW_VERSION, 0x00, KISS_FEND,
 			CMD_PLATFORM, 0x00, KISS_FEND,
@@ -2608,13 +2613,28 @@ pub struct RNodeStats {
 mod tests {
 	use super::*;
 
+	/// The state of an RNode's KISS reader, as in the firmware's
+	/// serial_callback: the FEND that ends a data frame only ends it, and
+	/// bytes outside a frame are ignored until the next FEND.
+	struct FirmwareReader {
+		in_frame: bool,
+		command: Option<u8>,
+		body: Vec<u8>,
+	}
+
 	/// An RNode on the far side of the apps' Bluetooth callback. It answers
 	/// detect, the firmware version, platform and MCU after `detect_delay`
 	/// (never, if None), and echoes each radio setting at once, as the
-	/// firmware does.
-	fn callback_rnode(detect_delay: Option<Duration>) -> Arc<Mutex<RNodeInterface>> {
+	/// firmware does. With `inside_data_frame` it starts in the middle of a
+	/// data frame, as after a link that was lost while the app was sending.
+	fn callback_rnode(detect_delay: Option<Duration>, inside_data_frame: bool) -> Arc<Mutex<RNodeInterface>> {
 		let feed: Arc<Mutex<Option<Sender<u8>>>> = Arc::new(Mutex::new(None));
 		let to_iface = Arc::clone(&feed);
+		let reader = Arc::new(Mutex::new(FirmwareReader {
+			in_frame: inside_data_frame,
+			command: if inside_data_frame { Some(CMD_DATA) } else { None },
+			body: if inside_data_frame { vec![0x01] } else { Vec::new() },
+		}));
 		let send_fn: Arc<dyn Fn(&[u8]) -> bool + Send + Sync> = Arc::new(move |data: &[u8]| {
 			let Some(tx) = to_iface.lock().unwrap().clone() else { return false };
 			let frame_bytes = |body: &[u8]| {
@@ -2624,21 +2644,46 @@ mod tests {
 				bytes
 			};
 			let mut late = Vec::new();
-			for frame in data.split(|&b| b == KISS_FEND).filter(|f| !f.is_empty()) {
-				match frame[0] {
-					CMD_DETECT => late.extend(frame_bytes(&[CMD_DETECT, DETECT_RESP])),
-					CMD_FW_VERSION => late.extend(frame_bytes(&[CMD_FW_VERSION, 1, 85])),
-					CMD_PLATFORM => late.extend(frame_bytes(&[CMD_PLATFORM, PLATFORM_ESP32])),
-					CMD_MCU => late.extend(frame_bytes(&[CMD_MCU, 0x81])), // the firmware's MCU_ESP32
-					CMD_FREQUENCY | CMD_BANDWIDTH | CMD_TXPOWER | CMD_SF | CMD_CR | CMD_RADIO_STATE
-					| CMD_ST_ALOCK | CMD_LT_ALOCK => {
-						for b in frame_bytes(frame) {
-							let _ = tx.send(b);
+			let mut reader = reader.lock().unwrap();
+			for &b in data {
+				if reader.in_frame && b == KISS_FEND && reader.command == Some(CMD_DATA) {
+					reader.in_frame = false;
+					reader.command = None;
+					reader.body.clear();
+					continue;
+				}
+				if b == KISS_FEND {
+					if let (true, Some(command)) = (reader.in_frame, reader.command) {
+						let mut frame = vec![command];
+						frame.extend_from_slice(&reader.body);
+						match command {
+							CMD_DETECT => late.extend(frame_bytes(&[CMD_DETECT, DETECT_RESP])),
+							CMD_FW_VERSION => late.extend(frame_bytes(&[CMD_FW_VERSION, 1, 85])),
+							CMD_PLATFORM => late.extend(frame_bytes(&[CMD_PLATFORM, PLATFORM_ESP32])),
+							CMD_MCU => late.extend(frame_bytes(&[CMD_MCU, 0x81])), // the firmware's MCU_ESP32
+							CMD_FREQUENCY | CMD_BANDWIDTH | CMD_TXPOWER | CMD_SF | CMD_CR | CMD_RADIO_STATE
+							| CMD_ST_ALOCK | CMD_LT_ALOCK => {
+								for b in frame_bytes(&frame) {
+									let _ = tx.send(b);
+								}
+							}
+							_ => {}
 						}
 					}
-					_ => {}
+					reader.in_frame = true;
+					reader.command = None;
+					reader.body.clear();
+					continue;
+				}
+				if reader.in_frame {
+					if reader.command.is_none() {
+						reader.command = Some(b);
+					} else {
+						reader.body.push(b);
+					}
 				}
 			}
+			drop(reader);
 			if let (false, Some(delay)) = (late.is_empty(), detect_delay) {
 				thread::spawn(move || {
 					thread::sleep(delay);
@@ -2672,17 +2717,26 @@ mod tests {
 	// link is encrypted again, so its answer to detect can come late.
 	#[test]
 	fn bluetooth_rnode_answering_detect_after_a_second_is_configured() {
-		let interface = callback_rnode(Some(Duration::from_secs(1)));
+		let interface = callback_rnode(Some(Duration::from_secs(1)), false);
 		RNodeInterface::configure_device_shared(&interface).expect("configure");
 		assert!(interface.lock().unwrap().inner.lock().unwrap().online);
 	}
 
 	#[test]
 	fn bluetooth_rnode_never_answering_detect_fails_after_the_wait() {
-		let interface = callback_rnode(None);
+		let interface = callback_rnode(None, false);
 		let started = Instant::now();
 		let err = RNodeInterface::configure_device_shared(&interface).unwrap_err();
 		assert_eq!(err.kind(), io::ErrorKind::NotConnected);
 		assert!(started.elapsed() < Duration::from_secs(9));
+	}
+
+	// A link lost while the app was sending leaves the RNode inside a data
+	// frame; the FEND that starts the next detect request only ends that frame.
+	#[test]
+	fn rnode_left_inside_a_data_frame_still_answers_detect() {
+		let interface = callback_rnode(Some(Duration::ZERO), true);
+		RNodeInterface::configure_device_shared(&interface).expect("configure");
+		assert!(interface.lock().unwrap().inner.lock().unwrap().online);
 	}
 }
