@@ -1643,7 +1643,7 @@ impl RNodeInterface {
 	}
 
 	fn validate_radio_state(&self) -> bool {
-		let inner = self.inner.lock().unwrap();
+		let mut inner = self.inner.lock().unwrap();
 		if inner.connection.is_ble() && inner.connection.ble_device_disappeared() {
 			println!("BLE device disappeared during radio state validation");
 			return false;
@@ -1664,11 +1664,6 @@ impl RNodeInterface {
 			return false;
 		}
 
-		if inner.r_txpower != Some(inner.txpower) {
-			println!("TX power mismatch");
-			return false;
-		}
-
 		if inner.r_sf != Some(inner.sf) {
 			println!("Spreading factor mismatch");
 			return false;
@@ -1677,6 +1672,29 @@ impl RNodeInterface {
 		if inner.r_state != Some(inner.state) {
 			println!("Radio state mismatch");
 			return false;
+		}
+
+		// A board with an amplifier makes only part of the power range (a
+		// Heltec V4.3 nothing below 13 dBm). While its radio is on, the
+		// firmware answers a TX power setting with the power it will use, and
+		// the radio stays on when a Bluetooth link is lost, so a reconnect
+		// gets that answer. It already transmits at that power from its first
+		// setup on. Stock RNS fails the setup when only the power differs;
+		// this takes the reported power instead.
+		match inner.r_txpower {
+			Some(reported) if reported == inner.txpower => {}
+			Some(reported) => {
+				let side = if reported > inner.txpower { "below" } else { "above" };
+				println!(
+					"RNodeInterface[{}] The RNode transmits at {} dBm; {} dBm is {} what it can make",
+					self.name, reported, inner.txpower, side
+				);
+				inner.txpower = reported;
+			}
+			None => {
+				println!("TX power mismatch");
+				return false;
+			}
 		}
 
 		true
@@ -2680,12 +2698,31 @@ mod tests {
 		body: Vec<u8>,
 	}
 
+	/// How the RNode below answers a radio setting: given the command and the
+	/// body it was sent, the body it reports back.
+	type SettingAnswer = fn(u8, &[u8]) -> Vec<u8>;
+
+	fn echo(_command: u8, body: &[u8]) -> Vec<u8> {
+		body.to_vec()
+	}
+
+	fn callback_rnode(detect_delay: Option<Duration>, inside_data_frame: bool) -> Arc<Mutex<RNodeInterface>> {
+		callback_rnode_with(detect_delay, inside_data_frame, 17, echo)
+	}
+
 	/// An RNode on the far side of the apps' Bluetooth callback. It answers
 	/// detect, the firmware version, platform and MCU after `detect_delay`
-	/// (never, if None), and echoes each radio setting at once, as the
-	/// firmware does. With `inside_data_frame` it starts in the middle of a
-	/// data frame, as after a link that was lost while the app was sending.
-	fn callback_rnode(detect_delay: Option<Duration>, inside_data_frame: bool) -> Arc<Mutex<RNodeInterface>> {
+	/// (never, if None), and answers each radio setting at once with
+	/// `answer`, which for the firmware is mostly an echo. With
+	/// `inside_data_frame` it starts in the middle of a data frame, as after
+	/// a link that was lost while the app was sending. The interface asks
+	/// for `txpower`.
+	fn callback_rnode_with(
+		detect_delay: Option<Duration>,
+		inside_data_frame: bool,
+		txpower: u8,
+		answer: SettingAnswer,
+	) -> Arc<Mutex<RNodeInterface>> {
 		let feed: Arc<Mutex<Option<Sender<u8>>>> = Arc::new(Mutex::new(None));
 		let to_iface = Arc::clone(&feed);
 		let reader = Arc::new(Mutex::new(FirmwareReader {
@@ -2713,7 +2750,7 @@ mod tests {
 				if b == KISS_FEND {
 					if let (true, Some(command)) = (reader.in_frame, reader.command) {
 						let mut frame = vec![command];
-						frame.extend_from_slice(&reader.body);
+						frame.extend(answer(command, &reader.body));
 						match command {
 							CMD_DETECT => late.extend(frame_bytes(&[CMD_DETECT, DETECT_RESP])),
 							CMD_FW_VERSION => late.extend(frame_bytes(&[CMD_FW_VERSION, 1, 85])),
@@ -2755,7 +2792,7 @@ mod tests {
 		let config = RNodeRadioConfig {
 			frequency: 914_875_000,
 			bandwidth: 125_000,
-			txpower: 17,
+			txpower,
 			sf: 10,
 			cr: 5,
 			flow_control: false,
@@ -2796,5 +2833,38 @@ mod tests {
 		let interface = callback_rnode(Some(Duration::ZERO), true);
 		RNodeInterface::configure_device_shared(&interface).expect("configure");
 		assert!(interface.lock().unwrap().inner.lock().unwrap().online);
+	}
+
+	// A Heltec V4.3 makes nothing below 13 dBm. While its radio is on, as it
+	// still is when the phone reconnects, it answers a power of 12 with 13.
+	fn lowest_power_13(command: u8, body: &[u8]) -> Vec<u8> {
+		match command {
+			CMD_TXPOWER => vec![body[0].max(13)],
+			_ => body.to_vec(),
+		}
+	}
+
+	#[test]
+	fn rnode_answering_the_nearest_power_it_can_make_is_configured_at_that_power() {
+		let interface = callback_rnode_with(Some(Duration::ZERO), false, 12, lowest_power_13);
+		RNodeInterface::configure_device_shared(&interface).expect("configure");
+		let iface = interface.lock().unwrap();
+		let inner = iface.inner.lock().unwrap();
+		assert!(inner.online);
+		assert_eq!(inner.txpower, 13);
+	}
+
+	#[test]
+	fn rnode_answering_another_power_and_another_setting_is_not_configured() {
+		fn power_and_spreading_factor(command: u8, body: &[u8]) -> Vec<u8> {
+			match command {
+				CMD_SF => vec![body[0] + 1],
+				_ => lowest_power_13(command, body),
+			}
+		}
+		let interface = callback_rnode_with(Some(Duration::ZERO), false, 12, power_and_spreading_factor);
+		let err = RNodeInterface::configure_device_shared(&interface).unwrap_err();
+		assert_eq!(err.to_string(), "Radio parameters did not validate");
+		assert!(!interface.lock().unwrap().inner.lock().unwrap().online);
 	}
 }
